@@ -4,7 +4,7 @@
  */
 'use strict';
 const CDN='https://cdn.jsdelivr.net/pyodide/v0.28.2/full/';
-const MODULES=['autoport.py','autoport_family.py','autoport_geometry.py','autoport_materials.py','autoport_rig.py','autoport_profile.py','autoport_audio.py','autoport_lod.py','autoport_dts.py','dae_stream.py','autoport_flex_transform.py','polygon_fix.py','carbin.py','procedural.py','web_archive.py','browser_backend.py','quality_gate.py','source_overlay.py'];
+const MODULES=['autoport.py','autoport_optics.py','autoport_family.py','autoport_geometry.py','autoport_materials.py','autoport_rig.py','autoport_profile.py','autoport_audio.py','autoport_lod.py','autoport_dts.py','dae_stream.py','autoport_flex_transform.py','polygon_fix.py','carbin.py','procedural.py','web_archive.py','browser_backend.py','quality_gate.py','source_overlay.py'];
 let busy=false,pyodide=null;
 function emit(stage,message,pct,extra={}){self.postMessage({type:'progress',stage,message,pct,...extra});}
 self.steelProgress=s=>{try{self.postMessage(JSON.parse(s));}catch(_){/* bounded converter text only */}};
@@ -19,12 +19,12 @@ async function init(){
  emit('init','Подготовка NumPy, COLLADA и текстур',3);
  await pyodide.loadPackage(['numpy','pillow','lxml']);
  // Load actual SteelSpring meshoptimizer topology algorithm and its original coverage checks.
- importScripts('./backend/vendor/meshoptimizer/meshopt_simplifier.js?v=6.0.2','./backend/autoport_normal_lod.js?v=6.0.2','./lod-browser.js?v=6.0.2');
+ importScripts('./backend/vendor/meshoptimizer/meshopt_simplifier.js?v=6.0.3','./backend/autoport_normal_lod.js?v=6.0.3','./lod-browser.js?v=6.0.3');
  if(!self.MeshoptSimplifier||!self.MeshoptSimplifier.supported)throw Error('WebAssembly meshoptimizer недоступен');
  await self.MeshoptSimplifier.ready;
  pyodide.FS.mkdir('/pipeline');
  await Promise.all(MODULES.map(async n=>{
-   const res=await fetch(new URL('./backend/'+n+'?v=6.0.2',self.location.href),{cache:'no-cache'});
+   const res=await fetch(new URL('./backend/'+n+'?v=6.0.3',self.location.href),{cache:'no-cache'});
    if(!res.ok)throw Error('Неполный комплект конвертера: '+n);
    pyodide.FS.writeFile('/pipeline/'+n,new Uint8Array(await res.arrayBuffer()));
  }));

@@ -16,6 +16,7 @@ def issues(r,chunks):
     if b'WHEL' not in chunks or not wheel.get('source_meshes') or wheel.get('procedural_tire',True):add('wheel_mesh','Нет полной исходной модели колеса с шиной')
     lamp=r.get('lamps') or {};omitted=lamp.get('omitted_glowmap_domains',[])
     missing_on=sorted({x['on_material'] for x in omitted if not x.get('on_material_available')})
+    if lamp.get('projected_sources'):add('lamp_projection','Свет перенесён с реальных полигонов на видимые плафоны; рисунок растеризован, для стоп-сигналов используется покрытие треугольников',lamp['projected_sources'])
     if omitted:add('lamp_uv_unsupported','Некоторые исходные световые узоры нельзя перенести без UV-атласа или отсутствующей текстуры',[(x['material'],x.get('omission_reason')) for x in omitted])
     if missing_on:add('lamp_emission','В ZIP нет авторских материалов включённой оптики',missing_on)
     tuning=rig.get('source_wheel_tuning') or {};missing_tuning={}

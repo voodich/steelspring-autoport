@@ -232,10 +232,13 @@ def read_dts(path,selected,palette,seen,notes,body_wheels):
         C=palette.colors(mat,U,name,[.58,.58,.58],len(P))
         textured=bool(U is not None and palette.has_texture(mat))
         smooth=paint_material(mat) or 'glass' in mat.lower() or wheel
+        lamp_uv=[] if mat.casefold() in getattr(palette,'lamp_aliases',()) and not wheel else None
         if paint_material(mat) and not wheel:r=weld(P,N,C,I)
-        else:r=weld_source(P,N,C,I,U,textured=textured,smooth=smooth)
+        else:r=weld_source(P,N,C,I,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv)
         if r:
-            out.append(Mesh(name,chosen[name],mat,*r,wheel));mesh_count+=1
+            mesh=Mesh(name,chosen[name],mat,*r,wheel)
+            if lamp_uv:mesh.source_lamp_uv=lamp_uv[0];mesh.lamp_corner_uv=lamp_uv[1]
+            out.append(mesh);mesh_count+=1
     seen.update(m.name for m in out)
     notes.add('Static DTS v26 flexbody rest geometry; no DTS animation or scripts executed')
     return collapse_opaque_glass(out,notes),{'file':path.name,'source_up_axis':'Z_UP','unit_meter':1.,'selected_raw_triangles':total,'material_blocks':mesh_count,'geometry_format':'DTS v26','source_objects':len(shape.objects),'source_materials':len(shape.materials)}

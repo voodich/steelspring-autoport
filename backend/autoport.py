@@ -777,7 +777,7 @@ def validate_lamp_metadata(car,q):
         front=np.concatenate(groups[:2]);require(np.all(cnt[m]==3) and np.all(np.isin(m,front)) and np.array_equal(np.unique(ix[m]),uv),'LAMP v2 UV-to-lens domain mismatch')
     require(off==len(q) and bool(seen),'Empty or trailing LAMP metadata')
 
-def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None):
+def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None,projected=None,want_uv=False):
     pnodes=np.asarray([n['pos'] for n in rig['nodes']],dtype='f4');zones=np.asarray([n['zone'] for n in rig['nodes']])
     anchor={int(w['anchor']) for w in rig['wheels']}
     base=np.array([i for i,z in enumerate(zones) if z!=4 and i not in anchor],dtype='i4')
@@ -806,7 +806,33 @@ def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None
     P=P[keep];N=N[keep];C=C[keep];D=D[keep];I=remap[I]
     valid_tri=(I[:,0]!=I[:,1])&(I[:,1]!=I[:,2])&(I[:,2]!=I[:,0])
     I=I[valid_tri]
-    if lamp_out is not None:
+    if projected is not None and lamp_out is not None:
+        from autoport_optics import slot_faces,attach
+        blocks=[]
+        for m in meshes:
+            labels=slot_faces(m,projected,want_uv)
+            if any(s is None for s in projected):
+                key=m.material.casefold()
+                fallback=proven_glow_triangles(m,glow_domains[key]) if key in (glow_domains or {}) else np.full(len(m.I),source_lamp_slot(m),dtype='i1')
+                xyz=m.P[m.I]
+                for i,s in enumerate(projected):
+                    if s is None:
+                        ok=(fallback==i)&np.all(xyz[:,:,0]*(1 if i&1 else -1)>0,1)&np.all(xyz[:,:,2]*(1 if i>=2 else -1)>0,1)
+                        labels[ok]=i
+            blocks.append(labels)
+        labels=np.concatenate(blocks)[valid_tri]
+        lamp_out[:]=[np.flatnonzero(labels==i).astype(int).tolist() for i in range(4)]
+        if want_uv:
+            PP,NN,CC,DD,II=attach(P,N,C,D,I,labels,projected,lamp_extra)
+            if len(P)<=120000<len(PP):
+                # Lamp metadata must never change physical geometry/LOD at
+                # the mobile vertex cap. Keep v1 coverage on untouched CARB.
+                lamp_extra.clear()
+                partial=np.concatenate([slot_faces(m,projected,False) for m in meshes])[valid_tri]
+                for i,s in enumerate(projected):
+                    if s is not None:lamp_out[i]=np.flatnonzero(partial==i).astype(int).tolist()
+            else:P,N,C,D,I=PP,NN,CC,DD,II
+    elif lamp_out is not None:
         lamp_out[:]=[[],[],[],[]]
         uv_by_mesh={}
         if lamp_extra is not None:
@@ -1041,6 +1067,8 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             if len(near)>=2:flex_refs[mesh]=near
         materials=sorted([f for f in local if f.name.lower().endswith('.materials.json')],key=lambda f:(f.is_relative_to(vdir),f.as_posix().lower()))
         pal=MaterialPalette(source_root,vdir,materials,cfg,info,load_relaxed)
+        from autoport_optics import controls,prepare
+        pal.lamp_aliases={} if any(n in owners for n in ('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')) else set(controls(selected))
         dae=sorted([f for f in local if f.suffix.lower() in ('.dae','.dts')],key=lambda f:(bool(supplemental_vehicle(source_root,f,vdir)),f.stem.casefold()!=vdir.name.casefold(),not f.is_relative_to(vdir),f.as_posix().casefold()))
         meshes=[];seen=set();geometry_report=[];fail=[]
         for f in dae:
@@ -1140,17 +1168,21 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         # A retry starts from untouched source topology, never cascades a
         # second simplifier over an already simplified exterior mesh. If
         # conservative quality cannot fit the mobile caps, reject the port.
-        lamp_lists=[];lamp_extra={};glow_evidence=[];glow_domains=authored_glowmap_domains(selected,pal,raw_body)
+        projected=None
+        if not any(m.name in ('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R') for m in raw_body):
+            slots=prepare(raw_body,selected,pal)
+            if any(s is not None for s in slots):projected=slots
+        lamp_lists=[];lamp_extra={};glow_evidence=[];glow_domains={} if projected is not None and all(s is not None for s in projected) else authored_glowmap_domains(selected,pal,raw_body)
         lamp_tex=verified_bmw_lamp_texture(selected,pal) if lamp_uv and any(getattr(m,'source_lamp_uv',None) is not None for m in raw_body) else None
         try:
-            verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence)
+            verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv)
         except AutoPortError as exc:
             if 'Mobile mesh limit' not in str(exc):raise
             retry_budget=max(5000,round(triangle_budget*.60))
             notes.add(f'Conservative LOD source retry at target {retry_budget}; mobile limits apply after skin welding')
             lod_quality=[]
             body=simplify_meshes(raw_body,retry_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)
-            try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence)
+            try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv)
 
             except AutoPortError as second:
                 if 'Mobile mesh limit' not in str(second):raise
@@ -1159,7 +1191,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 ratio=min(.78,112000/int(hit[1]),188000/int(hit[2]))*.86 if hit else .62
                 notes.add('Ordinary source paint LOD over mobile limit; attempting normal/color-aware gated contractions: '+str(second))
                 body=shading_preserving_relief(body,notes,lod_quality,ratio)
-                try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence)
+                try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv)
                 except AutoPortError as third:
                     if 'Mobile mesh limit' not in str(third):raise
                     raise AutoPortError('Source-preserving normal-aware LOD exceeds mobile caps; further model-specific tuning needed: '+str(third)) from third
@@ -1170,6 +1202,8 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         if any(lamp_lists):chunks[b'LAMP']=pack_lamp_metadata(car,lamp_lists,lamp_extra or None)
         lamp_counts=[len(g) for g in lamp_lists] if any(lamp_lists) else [0]*4
         lamp_report=dict(version=2 if lamp_extra and b'LAMP' in chunks else 1 if b'LAMP' in chunks else 0,triangles=lamp_counts,source_uv_vertices=len(lamp_extra.get('uv',[])),source_mask_bytes=len(lamp_extra.get('texture',b'')),source_mask_sha256=hashlib.sha256(lamp_extra['texture']).hexdigest() if lamp_extra.get('texture') else None,authored_glowmap_domains=glow_evidence,omitted_glowmap_domains=[x for x in glow_domains.values() if x and x.get('v1_allowed') is False],glowmap_unambiguous_domain_count=sum(x is not None for x in glow_domains.values()),glowmap_excluded_domain_count=sum(x is None for x in glow_domains.values()),representation='v2 exact retained source UV mask' if lamp_extra else 'v1 uniform tagged material domain; authored glow texture and individual high/low controls are not stored' if b'LAMP' in chunks else 'no verified retained lamp domain')
+        if projected is not None:
+            lamp_report.update(representation='Projected source light pattern on original optical surfaces; rear/legacy uses triangle coverage',projected_sources=[{'materials':v['materials'],'modes':v['modes'],'lit_texels':int(np.count_nonzero(v['mask']>=12))} if v is not None else None for v in projected],authoritative_uniform=False)
         if wraw is not None:chunks[b'WHEL']=wraw
         if pwr and pwr.get('enabled',True):chunks[b'PWR1']=pack_powertrain(pwr)
         else:notes.add('No supported source powertrain curve/gears; runtime basic fallback')

@@ -249,6 +249,7 @@
     reportList("Перенесённые комплектации",good.map(v => {
       if (!v || typeof v !== "object") return v;
       const meta = [v.quality==="source-checked"?"исходные данные проверены":"приближённо ("+normArray(v.quality_issues).length+" ограничений)"];
+      if(Array.isArray(v.lamps?.triangles)){const [fl,fr,rl,rr]=v.lamps.triangles;meta.push('Фары '+(+!!fl + +!!fr)+'/2 · стопы '+(+!!rl + +!!rr)+'/2');}
       if(v.lamps?.version===2)meta.push(`оптика UV (${v.lamps.source_uv_vertices} вершин)`);
       else if(v.lamps?.version===1)meta.push("оптика v1");else meta.push("нет подтверждённой оптики");
       if(v.lamps?.omitted_glowmap_domains?.length)meta.push("UV: пропущено "+v.lamps.omitted_glowmap_domains.length);
@@ -361,7 +362,7 @@
     progress({stage:"init",message:"Запускаем обработчик в фоне. Первый запуск может занять время."});
     el.progress.scrollIntoView({block:"nearest",behavior:"instant"});
     try {
-      const worker = new Worker("./worker.js?v=6.0.2");
+      const worker = new Worker("./worker.js?v=6.0.3");
       activeWorker = worker;
       worker.onerror = event => {
         if (id !== generation) return;

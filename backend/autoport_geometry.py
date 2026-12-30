@@ -91,6 +91,7 @@ def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False,lamp_uv_out=None):
         Q=P[chosen];T=rev[I];pts=Q[T];keep=(T[:,0]!=T[:,1])&(T[:,1]!=T[:,2])&(T[:,2]!=T[:,0]);keep &= np.linalg.norm(np.cross(pts[:,1]-pts[:,0],pts[:,2]-pts[:,0]),axis=1)>1e-10
         used=np.unique(T[keep]);need(np.array_equal(Q[used].astype('f4'),rr[0]),'Lamp UV inconsistent with source weld')
         lamp_uv_out.append(U[chosen[used]].astype('f4'))
+        lamp_uv_out.append(U[I[keep]].astype('f4'))  # independent face-corner sidecar; no render/rig re-weld
     return rr
 
 from autoport_materials import MaterialPalette,safe_texture_ref
@@ -269,13 +270,15 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             # old relaxed directional merge averaged up to 56-degree corner
             # normals; this produced facets on formerly smooth doors/quarters.
             lamp_uv=[] if name in ('svg70_headlight_L','svg70_headlight_R') and part==name and mat in ('headlight_frame_1','headlight_frame_2') else None
+            if mat.casefold() in getattr(palette,'lamp_aliases',()) and not wheel:
+                lamp_uv=[]
             if paint_material(mat) and not wheel:
                 res=weld(P,N if N is not None else normals(P,inv),C,inv)
             else:
                 res=weld_source(P,N,C,inv,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv)
             if res:
                 m=Mesh(name,part,mat,*res,wheel)
-                if lamp_uv:m.source_lamp_uv=lamp_uv[0]
+                if lamp_uv:m.source_lamp_uv=lamp_uv[0];m.lamp_corner_uv=lamp_uv[1]
                 output.append(m);mesh_count+=1
     visual=root.find(ns+'scene/'+ns+'instance_visual_scene')
     scenes=root.findall('.//'+ns+'visual_scene')
