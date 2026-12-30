@@ -26,3 +26,34 @@ def issues(r,chunks):
     for text in r.get('warnings',[]):
         if any(s in str(text).lower() for s in ('invalid/dynamic node','unsupported non-triangle collada','unresolved; runtime brake fallback')):add('unresolved','Пропущены исходные данные',text)
     return found
+
+
+def dependency_report(r):
+    """Retain exact evidence even when strict mode refuses to emit a package.
+    Folder hints are from authored paths, never guesses based on part names."""
+    import urllib.parse
+    from collections import defaultdict
+    mat=r.get('material') or {};sel=r.get('selection') or {}
+    missing=mat.get('missing_or_unreadable_textures') or []
+    grouped=defaultdict(set)
+    for raw in missing:
+        if not isinstance(raw,str):continue
+        try:parts=urllib.parse.unquote(raw,errors='strict').replace('\\','/').lstrip('/').split('/')
+        except UnicodeError:continue
+        if any(p in ('','.', '..') or ':' in p for p in parts):continue
+        if len(parts)>=3 and parts[0].casefold()=='vehicles':
+            grouped['/'.join(parts[:2])+'/'].add(raw)
+        elif len(parts)>=2 and parts[0].casefold()=='art':
+            grouped['art/'].add(raw)
+    vehicle=str(r.get('vehicle','')).casefold()
+    hints=[]
+    for folder,refs in sorted(grouped.items()):
+        model=folder.strip('/').split('/')[-1]
+        external=model.casefold()!=vehicle
+        archive_hint=model+'.zip' if folder.lower().startswith('vehicles/') and external else None
+        hints.append({'required_folder':folder,'local_archive_hint':archive_hint,'note':'Проверь свой ZIP с этим точным путём; имя архива только подсказка.' if archive_hint else 'Проверь наличие исходных файлов по этому пути.','references':sorted(refs)})
+    return {'missing_selected_parts':sel.get('missing_parts',[]),'missing_flex_meshes':sel.get('missing_flex_meshes',[]),
+            'jbeam_errors':sel.get('jbeam_errors',[]),'missing_textures':missing,'missing_uv':mat.get('missing_uv',[]),
+            'cooked_texture_aliases':mat.get('cooked_texture_aliases',[]),'local_archive_hints':hints,
+            'powertrain_source_flags':(r.get('powertrain') or {}).get('source_flags',0),
+            'wheel_mesh':r.get('wheel_mesh'),'source_fit_metadata':(r.get('rig') or {}).get('source_fit_metadata')}

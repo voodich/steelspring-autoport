@@ -7,7 +7,7 @@ from __future__ import annotations
 import argparse,collections,contextlib,hashlib,io,json,math,os,pathlib,re,stat,struct,sys,tempfile,unicodedata,wave,zipfile,zlib
 import numpy as np
 from lxml import etree as ET
-from web_archive import register,cached_tree,unregister,data_size,read_text_data,entry
+from web_archive import register,cached_tree,unregister,data_size,read_text_data,entry,is_alias
 from carbin import binary
 from autoport_geometry import (GeometryError,Mesh,MaterialPalette,read_dae,fallback_geometry,simplify_meshes,clean_mesh,unit_norm)
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -201,7 +201,7 @@ def load_relaxed(path,notes=None):
     return data
 def vehicle_candidates(root,files):
     # Standard mod layout, including an optional top-level wrapper folder.
-    choices={}
+    choices={};files=[p for p in files if not is_alias(p)]
     for f in files:
         if f.suffix.lower()!='.jbeam':continue
         rel=f.relative_to(root).parts
@@ -251,15 +251,23 @@ def select_config(vdir,files,config,notes):
     return info,{},'default'
 _PARTS_CACHE={}
 def clear_parts_cache():_PARTS_CACHE.clear()
+def vehicle_asset_dir(source_root,path):
+    parts=path.relative_to(source_root).parts
+    return tuple(parts[:2]) if len(parts)>=3 and parts[0].casefold()=='vehicles' else None
+def common_asset(source_root,path):
+    folder=vehicle_asset_dir(source_root,path)
+    return bool(folder and folder[1].casefold()=='common')
+def supplemental_vehicle(source_root,path,vdir):
+    folder=vehicle_asset_dir(source_root,path)
+    return folder if folder and folder[1].casefold()!='common' and is_alias(path) and not path.is_relative_to(vdir) else None
 def get_parts(source_root,vdir,files,notes):
-    common=source_root/'vehicles'/'common'
-    jbs=[f for f in files if f.suffix.lower()=='.jbeam' and (f.is_relative_to(vdir) or f.is_relative_to(common))]
+    jbs=[f for f in files if f.suffix.lower()=='.jbeam' and (f.is_relative_to(vdir) or common_asset(source_root,f) or supplemental_vehicle(source_root,f,vdir))]
     # Common processed first, authoritative vehicle/non-copy files last.
-    jbs.sort(key=lambda f:(f.is_relative_to(vdir),'copy' not in f.name.casefold(),f.as_posix().casefold()))
+    jbs.sort(key=lambda f:(not bool(supplemental_vehicle(source_root,f,vdir)),f.is_relative_to(vdir),'copy' not in f.name.casefold(),f.as_posix().casefold()))
     key=(str(source_root),str(vdir)) if jbs and entry(jbs[0]) and sum(data_size(f) for f in jbs)<=16*1024*1024 else None
     if key in _PARTS_CACHE:
         parts,origins,errors,warnings=_PARTS_CACHE[key];notes.update(warnings);return parts,origins,errors
-    before=set(notes);parts={};origins={};duplicates=0;errors=[]
+    before=set(notes);parts={};origins={};duplicates=0;errors=[];supplemental_conflicts=set()
     for f in jbs:
         try:j=load_relaxed(f,notes)
         except (ValueError,TypeError,KeyError,UnicodeError,OSError) as exc:errors.append(f.name+': '+str(exc));continue
@@ -267,7 +275,12 @@ def get_parts(source_root,vdir,files,notes):
         for k,o in j.items():
             if isinstance(o,dict) and isinstance(k,str):
                 if k in parts:duplicates+=1
+                external=supplemental_vehicle(source_root,f,vdir)
+                if external and (k in supplemental_conflicts or (k in parts and parts[k]!=o)):
+                    supplemental_conflicts.add(k);parts.pop(k,None);origins.pop(k,None);continue
+                if not external:supplemental_conflicts.discard(k)
                 parts[k]=o;origins[k]=f.relative_to(source_root).as_posix()
+    if supplemental_conflicts:notes.add('Conflicting selected-resource JBeam IDs excluded (not replaced by arbitrary definitions): '+', '.join(sorted(supplemental_conflicts)[:60]))
     if errors:notes.add(f'{len(errors)} malformed JBeam file(s) omitted')
     if duplicates:notes.add(f'{duplicates} duplicate part definition(s); selected vehicle/non-copy files take precedence')
     if key is not None:
@@ -618,8 +631,11 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         if len(hubs)>4:raise AutoPortError(f'Selected JBeam defines {len(hubs)} independent wheel hubs; current runtime supports 4 only (not converting a truck into a four-wheel copy)')
         if any(len(names)>1 for names in hubs.values()):notes.add('Selected dual/multiple tires share a physical hub; runtime reduces each to a single support with source-derived dimensions/inertia')
         # Source-root reference handling is deliberately scoped to chosen mod.
-        common=source_root/'vehicles'/'common'
-        local=[f for f in files if f.is_relative_to(vdir) or f.is_relative_to(common)]
+        # Authoritative vehicle/common always available; external stock vehicles
+        # can supply meshes only for their exact selected named JBeam owner.
+        selected_part_asset_dirs={k:supplemental_vehicle(source_root,source_root/v,vdir) for k,v in origins.items() if k in selected}
+        selected_dirs={x for x in selected_part_asset_dirs.values() if x}
+        local=[f for f in files if f.is_relative_to(vdir) or common_asset(source_root,f) or supplemental_vehicle(source_root,f,vdir) in selected_dirs]
         has_dae=any(f.suffix.casefold()=='.dae' for f in local)
         owners,wgroups=flex_owners(selected,notes,preserve_static_hub_parts=has_dae)
         from autoport_flex_transform import inactive_flex_names
@@ -647,17 +663,20 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             if len(near)>=2:flex_refs[mesh]=near
         materials=sorted([f for f in local if f.name.lower().endswith('.materials.json')],key=lambda f:(f.is_relative_to(vdir),f.as_posix().lower()))
         pal=MaterialPalette(source_root,vdir,materials,cfg,info,load_relaxed)
-        dae=sorted([f for f in local if f.suffix.lower() in ('.dae','.dts')],key=lambda f:(f.stem.casefold()!=vdir.name.casefold(),not f.is_relative_to(vdir),f.as_posix().casefold()))
+        dae=sorted([f for f in local if f.suffix.lower() in ('.dae','.dts')],key=lambda f:(bool(supplemental_vehicle(source_root,f,vdir)),f.stem.casefold()!=vdir.name.casefold(),not f.is_relative_to(vdir),f.as_posix().casefold()))
         meshes=[];seen=set();geometry_report=[];fail=[]
         for f in dae:
             # If no flexbody map is present, only the primary standalone static
             # geometry is imported, not every unrelated option mesh file.
             if not owners and meshes:break
+            folder=supplemental_vehicle(source_root,f,vdir)
+            allowed=owners if not folder else {n:owner for n,owner in owners.items() if selected_part_asset_dirs.get(owner)==folder and n not in seen}
+            if folder and not allowed:continue
             try:
                 if f.suffix.lower()=='.dts':
                     from autoport_dts import read_dts
-                    ms,gr=read_dts(f,owners,pal,seen,notes,wheel_names)
-                else:ms,gr=read_dae(f,owners,pal,seen,notes,wheel_names,flex_references=flex_refs,explicit_mounts=mounts)
+                    ms,gr=read_dts(f,allowed,pal,seen,notes,wheel_names)
+                else:ms,gr=read_dae(f,allowed,pal,seen,notes,wheel_names,flex_references=flex_refs,explicit_mounts=mounts)
             except (GeometryError,ValueError,KeyError,IndexError,TypeError,ET.XMLSyntaxError,OSError) as exc:
                 fail.append(f.name+': '+str(exc)[:180]);continue
             if ms:meshes.extend(ms);geometry_report.append(gr)

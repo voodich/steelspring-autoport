@@ -31,22 +31,32 @@ def _alias(s):return s.casefold().strip() if isinstance(s,str) else ''
 def _reparse(p):
     try:return p.is_symlink() or (hasattr(p,'is_junction') and p.is_junction())
     except OSError:return True
-def _inside_case_path(root,parts):
+def _case_path_result(root,parts):
+    """Distinguish absent references from invalid paths. Only absence permits an alias."""
     p=root
     for part in parts:
         q=p/part
         try:
+            if not p.is_dir():return 'invalid',None
             if not q.exists():
+                if _reparse(q):return 'invalid',None
                 found=[x for x in p.iterdir() if x.name.casefold()==part.casefold()]
-                if len(found)!=1:return None
+                if len(found)>1:return 'invalid',None
+                if not found:return 'absent',None
                 q=found[0]
-            if _reparse(q):return None
+            if _reparse(q):return 'invalid',None
             p=q
-        except (OSError,ValueError):return None
+        except (OSError,ValueError):return 'invalid',None
     try:
         q=p.resolve(strict=True)
-        return q if q.is_relative_to(root) and q.is_file() and q.suffix.casefold() in TEXTURE_SUFFIX and data_size(q)<=64*1024*1024 else None
-    except (OSError,ValueError):return None
+        if q.is_relative_to(root) and q.is_file() and q.suffix.casefold() in TEXTURE_SUFFIX and data_size(q)<=64*1024*1024:
+            return 'valid',q
+    except (OSError,ValueError):pass
+    return 'invalid',None
+
+def _inside_case_path(root,parts):
+    return _case_path_result(root,parts)[1]
+
 def safe_texture_ref(raw,source_root,vehicle_dir,base_dir=None):
     if not isinstance(raw,str) or not raw or len(raw)>1024:return None
     try:raw=urllib.parse.unquote(raw,errors='strict').replace('\\','/')
@@ -64,10 +74,31 @@ def safe_texture_ref(raw,source_root,vehicle_dir,base_dir=None):
         options.append((*v.relative_to(src).parts,*parts))
     options.append(tuple(parts))
     if len(parts)>=3 and parts[0].casefold()=='vehicles' and parts[1].casefold()==v.name.casefold():options.append((*v.relative_to(src).parts,*parts[2:]))
-    for opt in dict.fromkeys(options):
-        q=_inside_case_path(src,opt)
-        if q:return q
+    options=list(dict.fromkeys(options))
+    # Prefer authored PNG everywhere (including the existing vehicle-relative
+    # fallback). Never let a cooked file shadow the original PNG, even if the
+    # authored file exists but cannot be decoded. Exact references only.
+    for opt in options:
+        status,q=_case_path_result(src,opt)
+        if status=='valid':return q
+        if status=='invalid':return None
+    if pathlib.PurePosixPath(parts[-1]).suffix.casefold()!='.png':return None
+    # BeamNG cooked assets keep the complete stem: x.color.png -> x.color.dds;
+    # x.data.png -> x.data.dds. No extension search, directory search or fuzzy names.
+    matches=set()
+    for opt in options:
+        alt=(*opt[:-1],opt[-1][:-4]+'.dds')
+        status,q=_case_path_result(src,alt)
+        if status=='invalid':return None
+        if q is not None:matches.add(q)
+    if len(matches)==1:return next(iter(matches))
     return None
+
+def _cooked_alias(raw,path):
+    try:
+        name=pathlib.PurePosixPath(urllib.parse.unquote(raw,errors='strict').replace('\\','/')).name
+        return name.casefold().endswith('.png') and path.name.casefold()==name[:-4].casefold()+'.dds'
+    except (UnicodeError,ValueError,TypeError):return False
 
 @dataclass(frozen=True)
 class _Candidate:
@@ -96,7 +127,7 @@ class MaterialPalette:
         self.cache=collections.OrderedDict();self.cache_bytes=0
         self.missing_uv=set();self.sampled=set();self.missing=set();self.solid=set();self.fallback=set();self.paint_used=set()
         self.detail_used=set();self.glass_used=set();self.alpha_used=set();self.approximations=set();self.omitted=set()
-        self.texture_sources={};self.material_sources={};self.stats={};self._textured={}
+        self.texture_sources={};self.cooked_texture_aliases={};self.material_sources={};self.stats={};self._textured={}
         parts=config.get('parts',{})
         self.skin_slots={_alias(k):_alias(v) for k,v in parts.items() if isinstance(v,str) and isinstance(k,str) and k.casefold().startswith('skin') and v} if isinstance(parts,dict) else {}
         self.skin_values=set(self.skin_slots.values())
@@ -200,12 +231,22 @@ class MaterialPalette:
         if not isinstance(raw,str) or not raw:return None
         p=self._path(raw,base)
         if p is None:self.missing.add(raw);return None
+        cooked=_cooked_alias(raw,p)
+        # Prevent a renamed PNG (or other file) posing as cooked DDS. Decoder
+        # type and complete load still validated below, including DDS BC formats.
+        if cooked:
+            try:
+                with open_data(p) as source:
+                    if source.read(4)!=b'DDS ':raise ValueError('not a DDS file')
+            except (OSError,ValueError):
+                self.missing.add(raw);return None
         if p in self.cache:
             self.cache.move_to_end(p);a=self.cache[p]
         else:
             a=None
             try:
                 with open_data(p) as source, Image.open(source) as im:
+                    if cooked and im.format!='DDS':raise ValueError('Cooked asset is not a DDS image')
                     if not (0<im.width*im.height<=64*1024*1024):raise ValueError('image size cap')
                     # RGBA is important: source alpha masks must not become RGB-only.
                     im=im.convert('RGBA');im.thumbnail((1024,1024),Image.Resampling.LANCZOS)
@@ -220,6 +261,9 @@ class MaterialPalette:
         else:
             self.sampled.add(raw)
             self.texture_sources[raw]=p.relative_to(self.root).as_posix()
+            if cooked:
+                path=p.relative_to(self.root).as_posix()
+                self.cooked_texture_aliases[(raw,path)]={'reference':raw,'resolved':path,'rule':'exact-stem cooked DDS, original PNG absent, DDS decoder checked'}
         return a
     @staticmethod
     def sample(img,U,*,linear_rgb=False):
@@ -398,7 +442,7 @@ class MaterialPalette:
         return {'sampled_local_textures':sorted(self.sampled),'missing_or_unreadable_textures':sorted(self.missing),
                 'missing_uv':sorted(self.missing_uv),'solid_materials':sorted(self.solid),'dae_fallback_materials':sorted(self.fallback),
                 'paint_materials':sorted(self.paint_used),'selected_paints':[a.tolist() for a in self.paints],
-                'resolved_materials':self.material_sources,'resolved_texture_refs':self.texture_sources,'material_color_stats':stats,
+                'resolved_materials':self.material_sources,'resolved_texture_refs':self.texture_sources,'cooked_texture_aliases':[self.cooked_texture_aliases[k] for k in sorted(self.cooked_texture_aliases)],'material_color_stats':stats,
                 'detail_maps_baked':sorted(self.detail_used),'opaque_glass_materials':sorted(self.glass_used),
                 'alpha_test_materials':sorted(self.alpha_used),'omitted_transparent_covers':sorted(self.omitted),
                 'approximations':sorted(self.approximations),

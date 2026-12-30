@@ -284,6 +284,8 @@
     error("Не удалось завершить конвертацию", message);
     if(report&&typeof report==="object"){
       const failures=normArray(report.failed).slice(0,3);if(failures.length)el.errorText.textContent=message+" "+failures.map(v=>(v.name||v.id)+": "+friendlyReason(v.error)).join(" • ");
+      const hints=[...new Set(normArray(report.failed).flatMap(v=>normArray(v.source_evidence?.local_archive_hints).filter(x=>x.local_archive_hint).map(x=>x.required_folder+" (например, "+x.local_archive_hint+")")))];
+      if(hints.length)el.errorText.textContent+=" Нужны исходные ресурсы по путям: "+hints.slice(0,5).join(", ")+".";
       const raw=JSON.stringify(report,null,2);$("errorReportText").textContent=raw;
       if(reportURL)URL.revokeObjectURL(reportURL);
       reportURL=URL.createObjectURL(new Blob([raw],{type:"application/json;charset=utf-8"}));

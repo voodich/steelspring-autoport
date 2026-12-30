@@ -16,6 +16,7 @@ class Workspace:
     def files(self):return sorted(self.entries,key=lambda p:p.as_posix().casefold())
 _active={}
 aliases={}
+def is_alias(path):return Path(path).resolve() in aliases
 
 def register(root,source,entries,report):
     root=Path(root).resolve()

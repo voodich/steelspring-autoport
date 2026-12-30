@@ -25,7 +25,7 @@
         <p class="eyebrow"><span>BEAMNG.DRIVE</span><span aria-hidden="true">→</span><span>STEELSPRING</span></p>
         <h1>Твой автомобиль.<br><span>В мобильной игре.</span></h1>
         <p class="lede">Выбери ZIP-архив мода. Конвертер обработает найденные комплектации и соберёт один пакет SSPF для гаража (SSPK, если комплектация только одна).</p>
-          <p class="muted beta-note"><strong>AutoPort 5 · строгая проверка.</strong> переносится поддерживаемая часть исходной модели. Некоторые комплектации, внешние зависимости и 6×6 могут быть недоступны; отчёт покажет причину. Большие ZIP на телефоне могут конвертироваться долго.</p>
+          <p class="muted beta-note"><strong>AutoPort 5.1.1 · строгая проверка.</strong> переносится поддерживаемая часть исходной модели. Некоторые комплектации, внешние зависимости и 6×6 могут быть недоступны; отчёт покажет причину. Большие ZIP на телефоне могут конвертироваться долго.</p>
       </section>
 
       <div class="grid">
@@ -49,7 +49,7 @@
             </fieldset>
           </section>
           <div class="info"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M10 9v5M10 5.7v.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>В строгом режиме пакет не создаётся, если хотя бы в одной выбранной комплектации не хватает исходных данных. Можно выбрать только нужные комплектации.</span></div>
-          <details class="asset-extra"><summary>Подключить ZIP общих ресурсов <small>(необязательно)</small></summary><p class="muted">Если мод ссылается на штатные детали или текстуры, добавь свои архивы с путями <code>vehicles/common/</code> или <code>art/</code>. Не более 4 архивов, общий размер вместе с модом до 1 ГиБ. Ничего не скачивается из BeamNG.</p><input type="file" id="assetInputs" accept=".zip,application/zip" multiple aria-label="Локальные ZIP общих ресурсов"></details>
+          <details class="asset-extra"><summary>Подключить ZIP общих и штатных ресурсов <small>(необязательно)</small></summary><p class="muted">Если мод ссылается на штатные детали или текстуры, добавь свои архивы с путями <code>vehicles/common/</code>, <code>vehicles/&lt;модель&gt;/</code> или <code>art/</code>. Не более 4 архивов, общий размер вместе с модом до 1 ГиБ. Ничего не скачивается из BeamNG.</p><input type="file" id="assetInputs" accept=".zip,application/zip" multiple aria-label="Локальные ZIP общих ресурсов"></details>
           <label class="audio-option"><input id="compatOption" type="checkbox"><span>Разрешить приблизительный перенос <small>(потери и пропуски будут отмечены; по умолчанию выключено)</small></span></label>
           <label class="audio-option"><input id="audioOption" type="checkbox"><span>Перенести доступные WAV-звуки двигателя <small>(дольше и больше размер пакета)</small></span></label>
           <div class="actions">

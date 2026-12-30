@@ -127,7 +127,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
           'input':info,'warnings':['Physics is source-derived node/beam/slot reduction and numeric driveline; not a 1:1 BeamNG solver.',
           'Paint normals and topology retained; colors are baked from available local materials, not full source PBR. The game provides lighting/shadows.',
           'Unavailable base-game assets, nonliteral JBeam expressions, scripts/controllers, unsupported chassis layouts and missing audio are reported, never executed or fetched.'],
-          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'converter_build':'Pages 5'}
+          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'converter_build':'Pages 5.1.1'}
         fingerprints={};parts=[];total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
         progress(callback,'scan',f"Найдено {len(available)} комплектаций; выбранных {len(selected)}",12,configCount=len(selected))
         # One converter at a time; per-variant output staged locally, not retained as Python objects.
@@ -144,7 +144,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                     blob=fm.named(blob,name);chunks=ap.unpack_sspk(blob)
                     quality_issues=quality_gate.issues(r,chunks)
                     if quality_issues and policy=='strict':
-                        report['failed'].append({'id':cfg,'name':name,'status':'quality','error':'; '.join(q['message'] for q in quality_issues),'quality_issues':quality_issues})
+                        report['failed'].append({'id':cfg,'name':name,'status':'quality','error':'; '.join(q['message'] for q in quality_issues),'quality_issues':quality_issues,'source_evidence':quality_gate.dependency_report(r)})
                         del r,blob,chunks
                         continue
                     fp=tuple((tag,hashlib.sha256(chunks[tag]).hexdigest()) for tag in sorted(chunks) if tag not in (b'NAME',b'AUDI'))
@@ -176,10 +176,10 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                          'source_fit_metadata':source_rig,'body_bounds_m':r.get('body_bounds'),'global_offset_m':r.get('global_offset'),
                          'literal_source_hubs':r.get('literal_source_hubs_before_offset'),'wheel_mesh':r.get('wheel_mesh'),
                          'source_geometry':r.get('source_geometry'),'normal_qa':normal_qa,'material':{'sampled_textures':len(materials.get('sampled_local_textures',[])),
-                           'missing_uv':materials.get('missing_uv',[]),'missing_texture_count':len(missing_tex),'missing_or_unreadable_textures':missing_tex[:100],
+                           'cooked_texture_aliases':materials.get('cooked_texture_aliases',[]),'missing_uv':materials.get('missing_uv',[]),'missing_texture_count':len(missing_tex),'missing_or_unreadable_textures':missing_tex[:100],
                            'paint_materials':materials.get('paint_materials'),'approximations':materials.get('approximations',[])[:60]},
                          'powertrain':r.get('powertrain'),'source_audio':b'AUDI' in chunks,
-                         'quality':'approximate' if quality_issues else 'source-checked','quality_issues':quality_issues,
+                         'quality':'approximate' if quality_issues else 'source-checked','quality_issues':quality_issues,'source_evidence':quality_gate.dependency_report(r) if quality_issues else None,
                          'warningCount':len(warn),'warnings':warn,'bytes':len(blob),'seconds':round(time.monotonic()-t0,2),
                          'chunks':{k.decode():{'bytes':len(v),'sha256':hashlib.sha256(v).hexdigest()} for k,v in chunks.items()}})
                     del r,blob,chunks
