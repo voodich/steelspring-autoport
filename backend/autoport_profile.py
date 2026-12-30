@@ -68,21 +68,23 @@ def canonical_wheel(s):
     s=re.sub(r'[^a-z]','',s)
     return s[-2:].upper() if s[-2:] in ("fl","fr","rl","rr") and len(s)<=10 else None
 
-def drive_graph(parts):
-    devices={};connections={}
+def drive_graph(parts, all_outputs=False):
+    devices={};connections={};output_nodes={}
     for p in parts.values():
         for r in table(p.get('powertrain')):
             name=r.get("name");typ=r.get("type")
             if not isinstance(name,str) or not isinstance(typ,str):continue
             devices[name]=(typ,r.get('inputName'),r)
             wheel=canonical_wheel(r.get('connectedWheel'))
-            if wheel:connections[wheel]=name
+            if wheel:
+                connections[wheel]=name;output_nodes.setdefault(wheel,set()).add(name)
     # Some mods name shaft after wheel and declare connectedWheel in its dictionary.
     for p in parts.values():
         for n,o in p.items():
             if n in devices and isinstance(o,dict):
                 w=canonical_wheel(o.get('connectedWheel'))
-                if w:connections[w]=n
+                if w:
+                    connections[w]=n;output_nodes.setdefault(w,set()).add(n)
     def path(n):
         seen=set();route=[]
         while isinstance(n,str) and n in devices and n not in seen:
@@ -91,19 +93,30 @@ def drive_graph(parts):
                 return route
             n=parent
         return []
-    paths={w:path(n) for w,n in connections.items()}
+    if all_outputs:
+        paths={(w if len(ns)==1 else w+':'+n):path(n) for w,ns in sorted(output_nodes.items()) for n in sorted(ns)}
+    else:paths={w:path(n) for w,n in connections.items()}
     return devices,{w:p for w,p in paths.items() if p}
 
 FIELDS=('reverse_ratio','final_drive','idle_rpm','redline_rpm','upshift_rpm','shift_seconds',
         'efficiency','shift_efficiency','converter_stall','boost_psi','boost_rise','drag_area','rolling_resistance')
-def nominal_final_drive(config, driven_wheels):
+def nominal_final_drive(config, driven_wheels, selected_parts=None):
     """Use only the explicit selected common part ID convention *_finaldrive_R_323.
     The ratio is inferred from its name, not a loaded JBeam numeric coefficient.
     All actually driven axles must declare the same ratio (runtime has one FDR).
     """
     parts=config.get('parts',{}) if isinstance(config,dict) else {}
+    parts=parts if isinstance(parts,dict) else {}
+    values=list(parts.values())
+    # Active selected parts can supply defaults absent from .pc itself. An
+    # explicit empty slot disables the default, just as resolve_parts does.
+    for obj in (selected_parts or {}).values():
+        for section in ('slots2','slots'):
+            for row in table(obj.get(section)):
+                slot=row.get('name',row.get('type',row.get('slotType')))
+                if isinstance(slot,str) and slot not in parts:values.append(row.get('default'))
     ratios={}
-    for v in parts.values() if isinstance(parts,dict) else ():
+    for v in values:
         if not isinstance(v,str):continue
         m=re.fullmatch(r'(?:[A-Za-z0-9._-]+_)?finaldrive_([FR])_(\d{3,4})',v,re.I)
         if not m:continue
@@ -113,6 +126,56 @@ def nominal_final_drive(config, driven_wheels):
     if not wanted or any(len(ratios.get(a,()))!=1 for a in wanted):return None
     vals={next(iter(ratios[a])) for a in wanted}
     return next(iter(vals)) if len(vals)==1 else None
+
+def selected_final_drive(parts, config, objects, var, gearbox):
+    """One fixed final ratio in PWR1: multiply each declared differential or
+    shaft reduction once along *each* connected wheel-output route, never
+    multiply parallel axles or reaction torque metadata. A missing ratio on
+    an intermediate splitting differential is only an unparameterized unit
+    splitter; require a numeric leaf-side differential or finalDriveRatio.
+    Invalid/unequal/missing source reductions cannot claim source flag 4.
+    """
+    dev,paths=drive_graph(parts,all_outputs=True)
+    evidence={};valid=True
+    gb_raw=gearbox.get('finalDriveRatio');gb=num(gb_raw,var)
+    nominal=nominal_final_drive(config,{w[:2]:p for w,p in paths.items()},parts)
+    for wheel,path in sorted(paths.items()):
+        ratio=1.;stages=[];implicit=[];unresolved=[];proven_diff=False;object_ratio=False
+        for name in path:
+            kind,_,row=dev[name];kind=kind.lower();props=objects.get(name,{})
+            if 'gearbox' in kind:break # selected gear ratios have their own fields
+            if kind not in ('differential','shaft'):
+                # Explicit torsion-reactor gearRatio can be a reaction torque
+                # multiplier, not a second speed ratio. Do not double-count.
+                continue
+            raw=props['gearRatio'] if 'gearRatio' in props else row.get('gearRatio')
+            if raw is None:
+                if 'gearRatio' in props or 'gearRatio' in row:unresolved.append(name)
+                elif kind=='differential':
+                    if proven_diff:implicit.append(name)
+                    else:unresolved.append(name)
+                continue
+            q=num(raw,var)
+            if q is None or not .05<=q<=20:unresolved.append(name);continue
+            ratio*=q;stages.append({'device':name,'ratio':q,'source':'selected JBeam object' if 'gearRatio' in props else 'powertrain row'})
+            proven_diff|=kind=='differential'
+            object_ratio|=kind=='differential' and 'gearRatio' in props
+        # An explicit gearbox finalDriveRatio is used only when there is no
+        # separate numeric differential stage; never count a duplicate pair.
+        if not proven_diff and gb_raw is not None and gb is not None and .5<=gb<=20:
+            ratio*=gb;stages.append({'device':'gearbox.finalDriveRatio','ratio':gb,'source':'selected JBeam object'});proven_diff=True;object_ratio=True
+        # A unit hub row is not evidence that a selected missing final-drive
+        # part has ratio 1. Keep the nominal ID fallback or an estimate.
+        # A lone literal unity powertrain row is often a stock placeholder
+        # overridden by unavailable default JBeam. With no separate object
+        # proof or selected source final ratio, keep compatibility fallback.
+        unit_placeholder=abs(ratio-1)<1e-8 and (not object_ratio or (nominal is not None and abs(nominal-1)>1e-8))
+        if not proven_diff or unresolved or not .5<=ratio<=20 or unit_placeholder:valid=False
+        evidence[wheel]={'ratio':ratio if proven_diff and not unresolved else None,'stages':stages,'implicit_splitters':implicit,'unresolved':unresolved}
+    known=[q['ratio'] for q in evidence.values() if q['ratio'] is not None]
+    equal=bool(known) and all(math.isclose(x,known[0],rel_tol=1e-6,abs_tol=1e-6) for x in known)
+    return (known[0] if valid and equal and len(known)==len(paths) else None),evidence,('unequal driven-wheel ratios' if len(known)>1 and not equal else 'unresolved or missing driven-wheel reduction')
+
 
 def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
     var=variables(parts,config);dev,paths=drive_graph(parts);flags=0
@@ -175,18 +238,23 @@ def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
     else:
         p['forward']=[3.5,2.1,1.42,1.02,.78];p['reverse_ratio']=-3.2
         warnings.append('Gearbox ratios estimated (dynamic, missing, CVT or unsupported ratio table)')
-    final=value(differential,'gearRatio',var)
-    if final is None:
-        final=value(gearbox,'finalDriveRatio',var)
-    if final is not None and .5<=final<=20:
-        p['final_drive']=final;flags|=4;p['final_drive_provenance']='literal selected driven path'
+    final,ratio_evidence,ratio_issue=selected_final_drive(parts,config,objects,var,gearbox)
+    p['final_drive_paths']=ratio_evidence
+    if final is not None:
+        p['final_drive']=final;flags|=4;p['final_drive_provenance']='literal selected driven paths; per-output ratio products agree'
     else:
-        nominal=nominal_final_drive(config,paths)
-        if nominal is not None:
-            p['final_drive']=nominal;p['final_drive_provenance']='nominal selected final-drive part code (source definition unavailable)'
-            warnings.append(f'Final drive {nominal:.2f} inferred from explicit source final-drive part ID, not numeric JBeam')
+        # Preserve the old compatibility reduction where valid rather than
+        # silently substitute another axle/average. No proof flag for unequal
+        # axle ratios or incomplete paths in the single-ratio game format.
+        previous=value(differential,'gearRatio',var,value(gearbox,'finalDriveRatio',var))
+        nominal=nominal_final_drive(config,paths,parts)
+        if previous is not None and .5<=previous<=20:
+            p['final_drive']=previous;p['final_drive_provenance']='compatibility single-ratio approximation: '+ratio_issue
+        elif nominal is not None:
+            p['final_drive']=nominal;p['final_drive_provenance']='nominal selected final-drive part code: '+ratio_issue
         else:
-            p['final_drive']=3.7;p['final_drive_provenance']='estimated runtime fallback';warnings.append('Final drive estimated; no literal ratio on selected driven path')
+            p['final_drive']=3.7;p['final_drive_provenance']='estimated runtime fallback: '+ratio_issue
+        warnings.append('Final drive not fully representable/proven: '+ratio_issue+'; using '+str(p['final_drive'])+' for compatibility only')
     down=ctrl.get('highShiftDownRPM',gearbox.get('highShiftDownRPM'))
     if isinstance(down,list):
         dd=[num(x,var,0) for x in down]

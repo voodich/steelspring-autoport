@@ -68,4 +68,7 @@ def dependency_report(r):
             'jbeam_errors':sel.get('jbeam_errors',[]),'missing_textures':missing,'missing_uv':mat.get('missing_uv',[]),
             'cooked_texture_aliases':mat.get('cooked_texture_aliases',[]),'local_archive_hints':hints,
             'powertrain_source_flags':(r.get('powertrain') or {}).get('source_flags',0),
+            'final_drive':(r.get('powertrain') or {}).get('final_drive'),
+            'final_drive_provenance':(r.get('powertrain') or {}).get('final_drive_provenance'),
+            'final_drive_paths':(r.get('powertrain') or {}).get('final_drive_paths',{}),
             'wheel_mesh':r.get('wheel_mesh'),'source_fit_metadata':(r.get('rig') or {}).get('source_fit_metadata')}

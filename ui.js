@@ -19,6 +19,7 @@
     validate:"Проверка результата", done:"Обработка завершена"
   };
   let file = null, activeWorker = null, generation = 0, outputURL = null, reportURL = null;
+  let currentRequest=null, compatibleRetry=null;
   const niceSize = bytes => {
     if (!Number.isFinite(bytes) || bytes < 0) return "размер неизвестен";
     if (bytes < 1024) return `${bytes} Б`;
@@ -28,7 +29,7 @@
     return `${(mb / 1024).toLocaleString("ru-RU",{maximumFractionDigits:2})} ГБ`;
   };
   function error(title, description) {
-    $("errorReport").hidden=true;
+    $("errorReport").hidden=true;$("qualityRecovery").hidden=true;compatibleRetry=null;
     el.errorTitle.textContent = title;
     el.errorText.textContent = description;
     el.error.hidden = false;
@@ -37,6 +38,7 @@
   function stopWorker() {
     generation++;
     if (activeWorker) { activeWorker.terminate(); activeWorker = null; }
+    currentRequest=null;
     el.cancel.hidden = true;
     el.pick.disabled = !supported;
     catalogEls.panel.inert = false;
@@ -50,7 +52,7 @@
     el.download.removeAttribute("href");
     el.reportDownload.removeAttribute("href");
     $("errorReportDownload").removeAttribute("href");$("errorReport").hidden=true;
-    el.result.hidden = true;
+    el.result.hidden = true;$("qualityRecovery").hidden=true;compatibleRetry=null;
   }
   let selectRequest = 0;
   async function selectFile(next) {
@@ -284,7 +286,30 @@
     el.result.hidden = false;
     el.result.scrollIntoView({block:"start",behavior:"instant"});
   }
+  function showQualityRecovery(report,request) {
+    if(!request||request.file!==file||request.options.quality_policy!=="strict")return;
+    const failed=normArray(report.failed), recoverable=failed.filter(v=>v.status==="quality");
+    if(!recoverable.length)return;
+    compatibleRetry=request;
+    const container=$("qualityEvidence");container.replaceChildren();
+    for(const variant of recoverable){
+      const details=document.createElement("details"),label=document.createElement("summary");
+      label.textContent=(variant.name||variant.id)+": что отсутствует";details.append(label);
+      const list=document.createElement("ul"),evidence=variant.source_evidence||{};
+      for(const [title,entries] of [["Детали JBeam",evidence.missing_selected_parts],["Меши",evidence.missing_flex_meshes],["Текстуры",evidence.missing_textures],["UV",evidence.missing_uv]]){
+        const arr=normArray(entries);if(!arr.length)continue;
+        const li=document.createElement("li");li.textContent=title+" ("+arr.length+"): "+arr.join(", ");list.append(li);
+      }
+      for(const q of normArray(variant.quality_issues)){
+        const li=document.createElement("li");li.textContent=q.message+(q.detail?": "+q.detail:"");list.append(li);
+      }
+      details.append(list);container.append(details);
+    }
+    $("qualityRecovery").hidden=false;
+    el.error.scrollIntoView({block:"start",behavior:"instant"});
+  }
   function abortWithError(message, report) {
+    const request=currentRequest;currentRequest=null;
     stopWorker();
     el.progress.hidden = true;
     error("Не удалось завершить конвертацию", message);
@@ -296,10 +321,11 @@
       if(reportURL)URL.revokeObjectURL(reportURL);
       reportURL=URL.createObjectURL(new Blob([raw],{type:"application/json;charset=utf-8"}));
       $("errorReportDownload").href=reportURL;$("errorReport").hidden=false;
+      showQualityRecovery(report,request);
     }
   }
-  function start(mode="convert") {
-    if ((mode==="scan"?(!file||!supported):!canStart()) || activeWorker) return;
+  function start(mode="convert",retry=null) {
+    if ((retry?(!file||retry.file!==file||!supported):(mode==="scan"?(!file||!supported):!canStart())) || activeWorker) return;
     const id = ++generation;
     releaseOutput();
     el.error.hidden = true;
@@ -308,7 +334,7 @@
     progress({stage:"init",message:"Запускаем обработчик в фоне. Первый запуск может занять время."});
     el.progress.scrollIntoView({block:"nearest",behavior:"instant"});
     try {
-      const worker = new Worker("./worker.js?v=6.0.0");
+      const worker = new Worker("./worker.js?v=6.0.1");
       activeWorker = worker;
       worker.onerror = event => {
         if (id !== generation) return;
@@ -332,10 +358,13 @@
         }
       };
       const options={quality_policy:$('compatOption').checked?'compatibility':'strict',include_audio:$("audioOption").checked,engine_target:$("engineTarget").value};
-      const ref=$("referenceMass");if(mode==="convert"&&ref.value.trim()!==""){const m=Number(ref.value);if(!Number.isFinite(m)||m<520||m>8500)throw Error("Контрольная масса должна быть от 520 до 8500 кг.");options.reference_mass_kg=m;}
+      const ref=$("referenceMass");if(!retry&&mode==="convert"&&ref.value.trim()!==""){const m=Number(ref.value);if(!Number.isFinite(m)||m<520||m>8500)throw Error("Контрольная масса должна быть от 520 до 8500 кг.");options.reference_mass_kg=m;}
       if(chosenVehicle)options.vehicle=chosenVehicle;
       if(chosenConfigs)options.configs=chosenConfigs.slice();
-      worker.postMessage({type:mode,file,options,dependencies:mode==="convert"?Array.from($("assetInputs").files||[]):[]});
+      const request=retry?{type:"convert",file:retry.file,options:{...retry.options,quality_policy:"compatibility"},dependencies:retry.dependencies.slice()}
+        :{type:mode,file,options,dependencies:mode==="convert"?Array.from($("assetInputs").files||[]):[]};
+      currentRequest=request;
+      worker.postMessage(request);
     } catch (e) {
       abortWithError(e.message || String(e));
     }
@@ -353,16 +382,26 @@
     el.input.value = "";
     if (next) selectFile(next);
   });
+  function clearCompatibilityRetry(){compatibleRetry=null;$("qualityRecovery").hidden=true;}
+  for(const field of [$("audioOption"),$("compatOption"),$("assetInputs"),$("engineTarget"),$("referenceMass"),catalogEls.panel]){
+    field.addEventListener("change",clearCompatibilityRetry);
+  }
   catalogEls.vehicle.addEventListener("change",chooseVehicle);
   $("firstConfigs").addEventListener("click",()=>{
     if(activeWorker)return;
+    clearCompatibilityRetry();
     Array.from(catalogEls.options.querySelectorAll('input[type="checkbox"]')).forEach((input,i)=>input.checked=i<catalogLimit);
     updateConfigSelection();
   });
   $("clearConfigs").addEventListener("click",()=>{
     if(activeWorker)return;
+    clearCompatibilityRetry();
     catalogEls.options.querySelectorAll('input[type="checkbox"]').forEach(input=>input.checked=false);
     updateConfigSelection();
+  });
+  $("retryCompatible").addEventListener("click",()=>{
+    const request=compatibleRetry;if(!request||request.file!==file||activeWorker)return;
+    $("compatOption").checked=true;start("convert",request);
   });
   el.start.addEventListener("click", ()=>start("convert"));
   if(el.scan)el.scan.addEventListener("click",()=>start("scan"));

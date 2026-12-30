@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#111721">
   <title>SteelSpring · Конвертер автомобилей</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=6.0.0">
-  <script defer src="ui.js?v=6.0.0"></script>
+  <link rel="stylesheet" href="styles.css?v=6.0.1">
+  <script defer src="ui.js?v=6.0.1"></script>
 </head>
 <body>
   <div class="wrap">
@@ -25,7 +25,7 @@
         <p class="eyebrow"><span>BEAMNG.DRIVE</span><span aria-hidden="true">→</span><span>STEELSPRING</span></p>
         <h1>Твой автомобиль.<br><span>В мобильной игре.</span></h1>
         <p class="lede">Выбери ZIP-архив мода. Конвертер обработает найденные комплектации и соберёт один пакет SSPF для гаража (SSPK, если комплектация только одна).</p>
-          <p class="muted beta-note"><strong>AutoPort 6.0 · строгая проверка.</strong> переносится поддерживаемая часть исходной модели. Некоторые комплектации, внешние зависимости и 6×6 могут быть недоступны; отчёт покажет причину. Большие ZIP на телефоне могут конвертироваться долго.</p>
+          <p class="muted beta-note"><strong>AutoPort 6.0.1 · строгая проверка.</strong> переносится поддерживаемая часть исходной модели. Некоторые комплектации, внешние зависимости и 6×6 могут быть недоступны; отчёт покажет причину. Большие ZIP на телефоне могут конвертироваться долго.</p>
       </section>
 
       <div class="grid">
@@ -51,7 +51,7 @@
           <div class="info"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M10 9v5M10 5.7v.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>В строгом режиме пакет не создаётся, если хотя бы в одной выбранной комплектации не хватает исходных данных. Можно выбрать только нужные комплектации.</span></div>
           <details class="asset-extra"><summary>Подключить ZIP общих и штатных ресурсов <small>(необязательно)</small></summary><p class="muted">Если мод ссылается на штатные детали или текстуры, добавь свои архивы с путями <code>vehicles/common/</code>, <code>vehicles/&lt;модель&gt;/</code> или <code>art/</code>. Не более 4 архивов, общий размер вместе с модом до 1 ГиБ. Ничего не скачивается из BeamNG.</p><input type="file" id="assetInputs" accept=".zip,application/zip" multiple aria-label="Локальные ZIP общих ресурсов"></details>
           <label class="engine-target" for="engineTarget"><span>Версия SteelSpring</span>
-            <select id="engineTarget"><option value="0.4.1" selected>0.4.1+ · точная оптика LAMP v2</option><option value="0.4.0">0.4.0 · LAMP v1 (без UV-свечения)</option></select>
+            <select id="engineTarget"><option value="0.4.1" selected>0.4.1 / 0.4.2 · точная оптика LAMP v2</option><option value="0.4.0">0.4.0 · LAMP v1 (без UV-свечения)</option></select>
             <small>Новый формат свечения импортируется в 0.4.1 и выше. Фары размечаются только по подтверждённым материалам источника.</small></label>
           <details class="advanced-calibration"><summary>Дополнительно: контрольная масса</summary>
             <label for="referenceMass">Известная масса первой выбранной комплектации, кг</label>
@@ -73,7 +73,7 @@
           </section>
 
           <div id="errorBox" class="error" role="alert" hidden><b id="errorTitle"></b><p id="errorText"></p>
-          <details id="errorReport" hidden><summary>Отчёт о проблемах переноса</summary><pre id="errorReportText"></pre><a id="errorReportDownload" class="button outline" download="conversion-error-report.json">Скачать отчёт JSON</a></details></div>
+          <div id="qualityRecovery" hidden><p><strong>Можно сохранить совместимую версию.</strong> Отсутствующие исходные детали и параметры останутся в отчёте; точное соответствие оригиналу не гарантируется.</p><button id="retryCompatible" class="button primary" type="button">Экспортировать совместимую версию</button><div id="qualityEvidence"></div></div><details id="errorReport" hidden><summary>Отчёт о проблемах переноса</summary><pre id="errorReportText"></pre><a id="errorReportDownload" class="button outline" download="conversion-error-report.json">Скачать отчёт JSON</a></details></div>
 
           <section id="resultPanel" class="result panel" aria-label="Результат конвертации" hidden>
             <div class="section-head"><div class="step"><span>03</span> РЕЗУЛЬТАТ</div><span class="tag success">ГОТОВО</span></div>
