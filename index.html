@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111721">
+  <title>SteelSpring · Конвертер автомобилей</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="ui.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="wordmark" href="./" aria-label="SteelSpring, главная">
+        <svg class="logo" viewBox="0 0 42 42" aria-hidden="true"><rect x="1" y="1" width="40" height="40" rx="12" fill="#143a36"/><path d="M11 12h20l-8 9h8L19 32h-8l9-10h-8z" fill="#8ef0c8"/></svg>
+        <span><b>SteelSpring</b><small>ПОРТИРОВАНИЕ МОДОВ</small></span>
+      </a>
+      <div class="privacy"><span class="dot"></span><span>Локально, в браузере</span></div>
+    </header>
+
+    <main>
+      <section class="intro">
+        <p class="eyebrow"><span>BEAMNG.DRIVE</span><span aria-hidden="true">→</span><span>STEELSPRING</span></p>
+        <h1>Твой автомобиль.<br><span>В мобильной игре.</span></h1>
+        <p class="lede">Выбери ZIP-архив мода. Конвертер обработает найденные комплектации и соберёт один пакет SSPF для гаража (SSPK, если комплектация только одна).</p>
+          <p class="muted beta-note"><strong>AutoPort 5 · строгая проверка.</strong> переносится поддерживаемая часть исходной модели. Некоторые комплектации, внешние зависимости и 6×6 могут быть недоступны; отчёт покажет причину. Большие ZIP на телефоне могут конвертироваться долго.</p>
+      </section>
+
+      <div class="grid">
+        <section class="card flow" aria-label="Конвертация">
+          <div class="section-head"><div class="step"><span>01</span> ИСХОДНЫЙ АРХИВ</div><span class="tag">.ZIP</span></div>
+
+          <div id="dropzone" class="dropzone">
+            <svg class="file-icon" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M12 5h16l10 10v28H12z" fill="#1e403b" stroke="#72e4b7" stroke-width="2.4" stroke-linejoin="round"/><path d="M28 5v11h10M21 7v17" stroke="#72e4b7" stroke-width="2.4" stroke-linejoin="round"/><path d="M18 10h3m0 4h3m-6 4h3m0 4h3M21 26h-4v8h8v-8z" stroke="#72e4b7" stroke-width="2" stroke-linejoin="round"/></svg>
+            <div class="drop-text"><b id="fileTitle">Архив автомобиля</b><p id="fileHint">Выбери файл или перетащи его сюда</p></div>
+            <button type="button" class="button outline" id="pickButton">Выбрать ZIP</button>
+            <input id="zipInput" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
+          </div>
+          <section id="catalogPanel" class="catalog" hidden aria-label="Выбор модели">
+            <label for="vehicleSelect" class="catalog-label">Автомобиль из архива</label>
+            <select id="vehicleSelect"></select>
+            <p id="catalogMessage" class="muted"></p>
+            <fieldset id="configFields" hidden><legend>Комплектации для этого пакета</legend>
+              <p id="configCounter" class="muted" role="status" aria-live="polite"></p>
+              <div class="config-actions"><button type="button" class="button outline" id="firstConfigs">Первые 128</button><button type="button" class="button outline" id="clearConfigs">Снять всё</button></div>
+              <div id="configOptions" class="config-options"></div>
+            </fieldset>
+          </section>
+          <div class="info"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M10 9v5M10 5.7v.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>В строгом режиме пакет не создаётся, если хотя бы в одной выбранной комплектации не хватает исходных данных. Можно выбрать только нужные комплектации.</span></div>
+          <details class="asset-extra"><summary>Подключить ZIP общих ресурсов <small>(необязательно)</small></summary><p class="muted">Если мод ссылается на штатные детали или текстуры, добавь свои архивы с путями <code>vehicles/common/</code> или <code>art/</code>. Не более 4 архивов, общий размер вместе с модом до 1 ГиБ. Ничего не скачивается из BeamNG.</p><input type="file" id="assetInputs" accept=".zip,application/zip" multiple aria-label="Локальные ZIP общих ресурсов"></details>
+          <label class="audio-option"><input id="compatOption" type="checkbox"><span>Разрешить приблизительный перенос <small>(потери и пропуски будут отмечены; по умолчанию выключено)</small></span></label>
+          <label class="audio-option"><input id="audioOption" type="checkbox"><span>Перенести доступные WAV-звуки двигателя <small>(дольше и больше размер пакета)</small></span></label>
+          <div class="actions">
+            <button id="startButton" class="button primary" disabled>Конвертировать <span aria-hidden="true">→</span></button>
+            <button id="scanButton" class="button outline" disabled>Выбрать комплектации</button>
+            <button id="cancelButton" class="button outline" hidden>Отменить</button>
+          </div>
+
+          <section id="progressPanel" class="progress panel" aria-label="Ход конвертации" hidden>
+            <div class="section-head"><div class="step"><span>02</span> ОБРАБОТКА</div><span id="percent" class="tag"></span></div>
+            <h2 id="stageTitle">Запуск движка</h2>
+            <progress id="progressBar" max="100" aria-label="Прогресс локальной конвертации"></progress>
+            <p id="statusText" role="status" aria-live="polite"></p>
+          </section>
+
+          <div id="errorBox" class="error" role="alert" hidden><b id="errorTitle"></b><p id="errorText"></p>
+          <details id="errorReport" hidden><summary>Отчёт о проблемах переноса</summary><pre id="errorReportText"></pre><a id="errorReportDownload" class="button outline" download="conversion-error-report.json">Скачать отчёт JSON</a></details></div>
+
+          <section id="resultPanel" class="result panel" aria-label="Результат конвертации" hidden>
+            <div class="section-head"><div class="step"><span>03</span> РЕЗУЛЬТАТ</div><span class="tag success">ГОТОВО</span></div>
+            <h2 id="resultTitle"></h2>
+            <p id="resultMeta" class="muted"></p>
+            <a id="download" class="button primary download" download>Скачать SSPF <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+            <div id="reportOverview" class="report"></div>
+            <a id="reportDownload" class="button outline report-download" download>Скачать отчёт JSON</a>
+            <details id="reportDetails"><summary>Полный отчёт конвертации</summary><pre id="reportText"></pre></details>
+            <p class="small">В игре открой гараж → импорт и выбери полученный .sspk или .sspf.</p>
+          </section>
+        </section>
+
+        <aside class="card guide">
+          <div class="section-head"><h2>Что будет обработано</h2></div>
+          <ol class="guide-list">
+            <li><div class="symbol"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 13 3-5h12l3 5v6h-3v-2H6v2H3zm0 0h18m-15 2h2m8 0h2" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg></div><div><b>Модели и материалы</b><p>Исходная сетка, нормали и колёса. Цвет текстур запекается; прозрачность и полный PBR не переносятся.</p></div></li>
+            <li><div class="symbol"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 19 9-14 9 14zM3 19 21 19M12 5v14" stroke="currentColor" stroke-width="1.6"/><circle cx="3" cy="19" r="2" fill="currentColor"/><circle cx="12" cy="5" r="2" fill="currentColor"/><circle cx="21" cy="19" r="2" fill="currentColor"/></svg></div><div><b>Физика комплектаций</b><p>Доступные данные JBeam: масса, узлы, связи и силовая установка.</p></div></li>
+            <li><div class="symbol"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="3" stroke="currentColor" stroke-width="1.6"/><path d="M8 9h8m-8 3h8m-8 3h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div><div><b>Отчёт совместимости</b><p>Успешные конфигурации, пропуски и ограничения переноса.</p></div></li>
+          </ol>
+          <div class="local"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><div><b>Архив остаётся на устройстве</b><p>Никакой отправки файлов на сервер. При первом запуске браузер может скачать служебные компоненты движка. Сам мод остаётся на устройстве.</p></div></div>
+        </aside>
+      </div>
+      <p class="caution" role="note">BeamNG и SteelSpring используют разные движки. Не все детали, скрипты или физические параметры можно перенести без потерь. Большие моды требуют больше свободной памяти; не закрывай страницу во время конвертации.</p>
+    </main>
+    <footer>SteelSpring / AutoPort <span>ZIP <strong>→</strong> SSPF</span></footer>
+  </div>
+  <noscript>Для конвертации необходимо включить JavaScript.</noscript>
+</body>
+</html>
