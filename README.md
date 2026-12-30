@@ -1,4 +1,4 @@
-# SteelSpring AutoPort 6.0
+# [SteelSpring AutoPort](https://voodich.github.io/steelspring-autoport/) 6.0
 Статический конвертер BeamNG ZIP → SteelSpring SSPK/SSPF. Работает в актуальном браузере на телефоне и ПК. Никакого сервера загрузки, аккаунта, телеметрии или выполнения Lua мода нет.
 
 1. Выбери ZIP автомобиля. При необходимости нажми «Выбрать комплектации» и отметь нужные .pc.
