@@ -47,7 +47,7 @@ def safe_name(label):
     return label
 
 def validate_options(options):
-    if not isinstance(options,dict) or not set(options)<= {'vehicle','configs','triangle_budget','include_audio','mass_regularization','quality_policy'}:raise ValueError('Unknown converter options')
+    if not isinstance(options,dict) or not set(options)<= {'vehicle','configs','triangle_budget','include_audio','mass_regularization','quality_policy','engine_target','reference_mass_kg'}:raise ValueError('Unknown converter options')
     vehicle=options.get('vehicle')
     if vehicle is not None and not isinstance(vehicle,str):raise ValueError('Invalid vehicle ID')
     wanted=options.get('configs')
@@ -62,7 +62,11 @@ def validate_options(options):
     if type(mass) not in (int,float) or not math.isfinite(mass) or not 0<=mass<=1:raise ValueError('Invalid mass regularization')
     policy=options.get('quality_policy','strict')
     if policy not in ('strict','compatibility'):raise ValueError('Unknown quality policy')
-    return vehicle,wanted,budget,include,mass,policy
+    target=options.get('engine_target','0.4.1')
+    if target not in ('0.4.0','0.4.1'):raise ValueError('Unknown engine target')
+    reference=options.get('reference_mass_kg')
+    if reference is not None and (type(reference) not in (int,float) or not math.isfinite(reference) or not 520<=reference<=8500):raise ValueError('Reference mass must be 520..8500 kg')
+    return vehicle,wanted,budget,include,mass,policy,target,reference
 
 class CatalogRequired(ValueError):
     def __init__(self,result,message):
@@ -102,7 +106,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
     source=Path(source).resolve();out_dir=Path(out_dir).resolve()
     if source==out_dir or source.is_dir() and out_dir.is_relative_to(source):raise ValueError('Choose a destination outside the source')
     if out_dir.exists():raise ValueError('Choose a fresh output directory')
-    vehicle,wanted,budget,include,mass,policy=validate_options(options or {})
+    vehicle,wanted,budget,include,mass,policy,target,reference=validate_options(options or {})
     progress(callback,'extract','ZIP: имена, размеры и целостность структуры; без полной распаковки в RAM',8)
     start=time.monotonic()
     with source_overlay.input_with_assets(source,dependencies,vehicle) as (root,files,info):
@@ -127,8 +131,8 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
           'input':info,'warnings':['Physics is source-derived node/beam/slot reduction and numeric driveline; not a 1:1 BeamNG solver.',
           'Paint normals and topology retained; colors are baked from available local materials, not full source PBR. The game provides lighting/shadows.',
           'Unavailable base-game assets, nonliteral JBeam expressions, scripts/controllers, unsupported chassis layouts and missing audio are reported, never executed or fetched.'],
-          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'converter_build':'Pages 5.1.2'}
-        fingerprints={};parts=[];total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
+          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'engine_target':target,'converter_build':'Pages 6.0.0','manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
+        fingerprints={};parts=[];calibration_delta=None;total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
         progress(callback,'scan',f"Найдено {len(available)} комплектаций; выбранных {len(selected)}",12,configCount=len(selected))
         # One converter at a time; per-variant output staged locally, not retained as Python objects.
         with tempfile.TemporaryDirectory(prefix='steel-web-variants-') as td:
@@ -138,7 +142,15 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                 t0=time.monotonic()
                 try:
                     config_arg=None if cfg=='default' and not any(p.suffix.casefold()=='.pc' for p in files if p.parent.name==cat['vehicle']) else cfg
-                    blob,r=ap.convert(root,vehicle=cat['vehicle'],config=config_arg,triangle_budget=budget,include_audio=include,mass_regularization=mass)
+                    calibration={}
+                    if reference is not None:
+                        if i==0:calibration={'reference_mass_kg':reference,'mass_reference_source':'user-supplied reference for '+cfg}
+                        elif calibration_delta is None:raise ValueError('Reference configuration could not be reduced; no weight guessed for remaining presets')
+                        else:calibration={'mass_calibration_delta':calibration_delta,'mass_reference_source':'static JBeam mass delta from user reference '+selected[0]['id']}
+                    blob,r=ap.convert(root,vehicle=cat['vehicle'],config=config_arg,triangle_budget=budget,include_audio=include,mass_regularization=mass,lamp_uv=(target=='0.4.1'),**calibration)
+                    if reference is not None and i==0:
+                        calibration_delta=r['rig']['source_fit_metadata']['mass_calibration']['delta_kg']
+                        report['manual_reference_delta_kg']=calibration_delta
                     fm.need(r['config']==cfg and r['vehicle']==cat['vehicle'],'Converter selected a different source configuration')
                     fm.need(not r.get('geometry_failures'),'One or more declared geometry files failed: '+str(r.get('geometry_failures',[]))[:900])
                     blob=fm.named(blob,name);chunks=ap.unpack_sspk(blob)
@@ -172,13 +184,13 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                             'Модель колёс: один меш WHEL с зеркалированием и размерами по осям. Разные дизайны дисков спереди/сзади и шины BeamNG не воспроизводятся.',
                             'Повреждение двигателя: движок использует переднюю зону, даже если исходный автомобиль среднемоторный или заднемоторный.',
                             'Материалы: SCAR запекает доступный цвет в вершины, без полноценного PBR, прозрачности и оригинальной карты нормалей; освещение и тени рисует игра.'],
-                         'mass_provenance':source_rig.get('mass_provenance'),
+                         'mass_provenance':source_rig.get('mass_provenance'),'mass_calibration':source_rig.get('mass_calibration'),'lamps':r.get('lamps',{'version':0,'triangles':[0]*4}),
                          'source_fit_metadata':source_rig,'body_bounds_m':r.get('body_bounds'),'global_offset_m':r.get('global_offset'),
                          'literal_source_hubs':r.get('literal_source_hubs_before_offset'),'wheel_mesh':r.get('wheel_mesh'),
                          'source_geometry':r.get('source_geometry'),'normal_qa':normal_qa,'material':{'sampled_textures':len(materials.get('sampled_local_textures',[])),
                            'cooked_texture_aliases':materials.get('cooked_texture_aliases',[]),'missing_uv':materials.get('missing_uv',[]),'missing_texture_count':len(missing_tex),'missing_or_unreadable_textures':missing_tex[:100],
                            'paint_materials':materials.get('paint_materials'),'approximations':materials.get('approximations',[])[:60]},
-                         'powertrain':r.get('powertrain'),'source_audio':b'AUDI' in chunks,
+                         'powertrain':r.get('powertrain'),'source_audio':b'AUDI' in chunks,'audio_evidence':r.get('audio'),
                          'quality':'approximate' if quality_issues else 'source-checked','quality_issues':quality_issues,'source_evidence':quality_gate.dependency_report(r) if quality_issues else None,
                          'warningCount':len(warn),'warnings':warn,'bytes':len(blob),'seconds':round(time.monotonic()-t0,2),
                          'chunks':{k.decode():{'bytes':len(v),'sha256':hashlib.sha256(v).hexdigest()} for k,v in chunks.items()}})
@@ -229,12 +241,12 @@ def main():
     parser=argparse.ArgumentParser(description='SteelSpring browser-snapshot offline data converter')
     parser.add_argument('source',type=Path);parser.add_argument('--list',action='store_true')
     parser.add_argument('--out',type=Path);parser.add_argument('--vehicle');parser.add_argument('--config',action='append')
-    parser.add_argument('--triangle-budget',type=int,default=150000);parser.add_argument('--compatibility',action='store_true');parser.add_argument('--include-audio',action='store_true')
+    parser.add_argument('--triangle-budget',type=int,default=150000);parser.add_argument('--compatibility',action='store_true');parser.add_argument('--include-audio',action='store_true');parser.add_argument('--engine-target',choices=('0.4.0','0.4.1'),default='0.4.1')
     args=parser.parse_args()
     if args.list:
         print(json.dumps(catalog(args.source,args.vehicle),ensure_ascii=False,indent=2));return
     if not args.out:parser.error('--out requires a fresh directory')
-    options={'quality_policy':'compatibility' if args.compatibility else 'strict','triangle_budget':args.triangle_budget,'include_audio':args.include_audio}
+    options={'quality_policy':'compatibility' if args.compatibility else 'strict','triangle_budget':args.triangle_budget,'include_audio':args.include_audio,'engine_target':args.engine_target}
     if args.vehicle:options['vehicle']=args.vehicle
     if args.config:options['configs']=args.config
     def show(row):print(row.get('stage',''),row.get('message',''),flush=True)

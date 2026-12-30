@@ -14,6 +14,17 @@ def issues(r,chunks):
     hubs=rig.get('wheel_provenance') or {};wheel=r.get('wheel_mesh') or {}
     if set(hubs)!=wheels or any('literal source hub' not in str(v) for v in hubs.values()):add('wheel_hubs','Не подтверждены четыре точки крепления колёс',hubs)
     if b'WHEL' not in chunks or not wheel.get('source_meshes') or wheel.get('procedural_tire',True):add('wheel_mesh','Нет полной исходной модели колеса с шиной')
+    lamp=r.get('lamps') or {};omitted=lamp.get('omitted_glowmap_domains',[])
+    missing_on=sorted({x['on_material'] for x in omitted if not x.get('on_material_available')})
+    if omitted:add('lamp_uv_unsupported','Некоторые исходные световые узоры нельзя перенести без UV-атласа или отсутствующей текстуры',[(x['material'],x.get('omission_reason')) for x in omitted])
+    if missing_on:add('lamp_emission','В ZIP нет авторских материалов включённой оптики',missing_on)
+    tuning=rig.get('source_wheel_tuning') or {};missing_tuning={}
+    for side in sorted(wheels):
+        proven=tuning.get(side,[]);needed=[]
+        if not any(str(v).startswith('frictionCoef tire') for v in proven):needed.append('frictionCoef')
+        if not any(str(v).startswith('brakeTorque ') for v in proven):needed.append('brakeTorque')
+        if needed:missing_tuning[side]=needed
+    if missing_tuning:add('wheel_tuning','Не подтверждены коэффициенты сцепления или тормоза исходных колёс',missing_tuning)
     drive=r.get('powertrain') or {}; flags=drive.get('source_flags') or 0
     lacking=[label for bit,label in [(1,'кривая момента'),(2,'передачи КПП'),(4,'главная пара'),(8,'диапазон оборотов'),(32,'привод')] if not flags&bit]
     if b'PWR1' not in chunks or lacking:add('drivetrain','Нет подтверждённых параметров трансмиссии',', '.join(lacking))

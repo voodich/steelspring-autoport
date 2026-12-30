@@ -103,6 +103,12 @@ footer strong{color:var(--green)}
 .config-options input{width:18px;height:18px;flex-shrink:0;accent-color:var(--green)}
 
 .audio-option{display:flex;align-items:flex-start;gap:9px;min-height:44px;padding:4px 0;margin:0 0 11px;font-size:13px;color:var(--mute);cursor:pointer}.audio-option input{width:18px;height:18px;flex-shrink:0;accent-color:var(--green);margin:2px 0 0}.audio-option small{font-size:11px;color:var(--dim);display:block}.catalog[inert]{opacity:.60}
+.engine-target,.advanced-calibration{display:block;color:var(--fg);font-size:13px;margin:0 0 14px;padding:12px;border:1px solid #394d5a;border-radius:12px;background:#1a2934}
+.engine-target span,.advanced-calibration label{display:block;margin-bottom:7px;font-weight:600}
+.engine-target select,.advanced-calibration input{width:100%;max-width:100%;font:inherit;background:#253644;color:var(--fg);min-height:44px;border:1px solid #536a7b;border-radius:9px;padding:8px;box-sizing:border-box}
+.engine-target small,.advanced-calibration small{display:block;color:var(--mute);font-size:12px;margin-top:8px;line-height:1.45}
+.advanced-calibration summary{cursor:pointer;min-height:32px;display:flex;align-items:center;font-weight:600}.advanced-calibration[open] summary{margin-bottom:8px}
+
 
 .config-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.config-actions .button{font-size:12px;min-height:44px;padding:8px 12px}
 

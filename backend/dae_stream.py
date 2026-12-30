@@ -56,7 +56,7 @@ class CheckedReader:
         return data
 
 def _parse_index(path):
-    ids=[];nodes=collections.defaultdict(set);count=0
+    ids=[];nodes=collections.defaultdict(set);count=0;discard=[]
     with open_data(path) as source:
         ctx=ET.iterparse(CheckedReader(source),events=('end',),tag=_TAGS,huge_tree=True,resolve_entities=False,no_network=True,load_dtd=False)
         for _,el in ctx:
@@ -73,10 +73,14 @@ def _parse_index(path):
             # Keep visual hierarchy and transforms in the compact metadata
             # tree. Static source parser never reads animation/controller geometry.
             if kind!='node':
-                parent=el.getparent()
-                if parent is not None:parent.remove(el)
-                el.clear()
+                # lxml can still own the current node/parent while yielding
+                # end events. Clear its payload now, unlink the lightweight
+                # placeholder only after the parser has completed.
+                el.clear(keep_tail=True);discard.append(el)
         root=ctx.root
+    for el in discard:
+        parent=el.getparent()
+        if parent is not None:parent.remove(el)
     if root.tag.split('}')[-1]!='COLLADA':raise ValueError('not COLLADA')
     if len({i for i,n in ids if i})!=sum(bool(i) for i,n in ids):raise ValueError('Duplicate DAE geometry IDs')
     return ids,dict(nodes),root
@@ -105,14 +109,16 @@ def selected_root(path,selected,seen):
     if not keep:return metadata,False
     cached=_cached_root(key,keep,ids,metadata)
     if cached is not None:return cached,True
+    discard=[]
     with open_data(path) as source:
         ctx=ET.iterparse(CheckedReader(source),events=('end',),tag=('{*}geometry','{*}library_animations','{*}library_controllers'),huge_tree=True,resolve_entities=False,no_network=True,load_dtd=False)
         for _,el in ctx:
             kind=el.tag.split('}')[-1]
             if kind=='geometry' and el.get('id') in keep:
                 _store_fragment(key,el);continue
-            parent=el.getparent()
-            if parent is not None:parent.remove(el)
-            el.clear()
+            el.clear(keep_tail=True);discard.append(el)
         root=ctx.root
+    for el in discard:
+        parent=el.getparent()
+        if parent is not None:parent.remove(el)
     return root,True

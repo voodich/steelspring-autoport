@@ -264,7 +264,7 @@ def source_mass_or_estimate(literal,generated_mass,fuel_mass,geometry_mass,warni
     warnings.append('Mass estimated; incomplete/implausible literal node weights')
     return geometry_mass,'estimated from normalized dimensions'
 
-def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regularization=.5):
+def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regularization=.5,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None):
     if source_axes not in ('beamng','normalized'):raise ValueError('Unsupported source axes')
     mass_regularization=num(mass_regularization)
     if mass_regularization is None or not 0<=mass_regularization<=1:raise ValueError('mass_regularization must be finite in [0,1]')
@@ -308,6 +308,15 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
     geom_mass=clip(width*height*length*96,650,2900)
     # Static mass is a lower bound if generated wheels/motor subcomponents are absent.
     mass,mass_origin=source_mass_or_estimate(literal,generated_mass,fuel_mass,geom_mass,warnings)
+    static_mass=float(mass);mass_calibration=None
+    if reference_mass_kg is not None or mass_calibration_delta is not None:
+        if reference_mass_kg is not None and mass_calibration_delta is not None:raise ValueError('Choose a reference mass or a family delta, not both')
+        value=reference_mass_kg if reference_mass_kg is not None else mass_calibration_delta
+        if type(value) not in (int,float) or not math.isfinite(value):raise ValueError('Invalid mass reference')
+        mass=float(reference_mass_kg) if reference_mass_kg is not None else static_mass+float(mass_calibration_delta)
+        if not 520<=mass<=8500:raise ValueError('Calibrated mass outside supported 520..8500 kg envelope')
+        mass_calibration=dict(static_estimate_kg=static_mass,target_kg=mass,delta_kg=mass-static_mass,source=mass_reference_source or 'explicit external reference; not a BeamNG measurement')
+        warnings.append(f'Mass calibrated explicitly: static estimate {static_mass:.1f} kg -> {mass:.1f} kg ({mass_calibration["source"]}); reduced solver and source coefficients retained')
     # Keep structural nodes within actual visible geometry. Exclude wheelhub/local machinery nodes.
     raw_zone=defaultdict(list);raw_panel=defaultdict(list);audit=defaultdict(int);source_edge_audit=defaultdict(int)
     for n in raw.values():
@@ -499,6 +508,9 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
     if len(seen)!=len(records) or len(records)>480 or len(beams)>6500:raise ValueError('Mobile reduced rig graph budget/connectivity violation')
     names=[r.pop('name') for r in records]
     report=dict(source_nodes=len(raw),source_beams=len(source_links),reduced_nodes=len(records),reduced_beams=len(beams),mass_provenance=mass_origin,mass_regularization=mass_regularization,mass_kg=sum(r['mass'] for r in records),wheel_provenance={k:v['provenance'] for k,v in wheels.items()},powertrain_source_flags=profile['source_flags'],source_wheel_tuning={n:q['provenance'] for n,q in tuning.items()},generated_wheel_mass_kg=generated_mass,estimated_fuel_mass_kg=fuel_mass,engine_damage_location='generic front-engine approximation; model-specific position not imported')
+    report['static_mass_estimate_kg']=static_mass
+    report['mass_calibration']=mass_calibration
+    if mass_calibration and abs(report['mass_kg']-mass)>1.:raise ValueError('Reduced rig cannot reproduce the requested reference mass within 1 kg')
     report['adaptation_counts']={**audit,'source_body_edge_disposition':dict(source_edge_audit)}
     rig=dict(version=1,nodes=records,beams=beams,wheels=wdefs,node_names=names,part_groups=part_groups,bindGroups=part_groups,mesh_groups=mesh_groups,target_mass_kg=report['mass_kg'],source_axes='Y-up,-Z-forward,meters',autoport_report=report)
     pack_powertrain(profile)

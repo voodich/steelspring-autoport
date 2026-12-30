@@ -14,7 +14,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 MAX_PACKAGE=64*1024*1024
 MAX_FILES=10000;MAX_FILE=384*1024*1024;MAX_TOTAL=2*1024*1024*1024;MAX_TEXT=32*1024*1024
 DATA_EXT={'.pc','.jbeam','.json','.dae','.dts','.obj','.mtl','.glb','.png','.jpg','.jpeg','.dds','.tga','.bmp','.webp','.wav','.ogg'}
-CHUNKS={b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI'}
+CHUNKS={b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI',b'LAMP'}
 class AutoPortError(ValueError):pass
 def require(test,msg):
     if not test:raise AutoPortError(msg)
@@ -476,7 +476,8 @@ def make_wheels(meshes,wheel_groups,notes,source_hubs=None):
     require(len(v)<=60000 and len(i)<=500000 and len(i)%3==0,'Wheel render budget exceeded')
     raw=struct.pack('<4sIII',b'WHEL',1,len(v),len(i))+v.tobytes()+i.tobytes()
     notes.add('One source wheel mesh reused with mirroring/physical per-axle dimensions; staggered wheel visual variants not individually preserved')
-    return raw,result,{'source_side':selected,'source_meshes':sorted(kept_names),'vertices':len(v),'triangles':len(i)//3,'source_width':width,'source_radius':radius,'assembled_center_available':assembled,'procedural_tire':procedural,'original_rim_radius':rim_radius}
+    wheel_evidence={side:{'source_meshes':sorted({m.name for m in data[0]}),'source_radius':float(data[3]),'source_width':float(data[2]),'procedural_tire':bool(data[5])} for side,data in units.items()}
+    return raw,result,{'source_side':selected,'source_meshes':sorted(kept_names),'vertices':len(v),'triangles':len(i)//3,'source_width':width,'source_radius':radius,'assembled_center_available':assembled,'procedural_tire':procedural,'original_rim_radius':rim_radius,'source_wheel_candidates':wheel_evidence,'runtime_visual_layout':'single WHEL mesh mirrored and resized per physical wheel; distinct axle rim silhouettes not preserved'}
 
 def bind_authored_door_glass(selected,rig,visible_meshes,notes):
     """Use only an exact literal flexbody group shared with ONE verified door.
@@ -539,7 +540,244 @@ def bind_authored_door_glass(selected,rig,visible_meshes,notes):
     report=rig.setdefault('autoport_report',{});report['door_glass_bindings']=verified;report['door_glass_unresolved']=unresolved
     return verified,unresolved
 
-def skin(meshes,rig):
+def source_lamp_slot(mesh,allow_frames=False):
+    # Exact original BMW domains have additional source-proof owner checks.
+    name=mesh.name;part=mesh.part;mat=mesh.material
+    known=('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')
+    if name in known:
+        if name!=part:return -1
+        if name in known[:2] and (mat in ('lowbeam_g70','highbeam_g70') or allow_frames and mat in ('headlight_frame_1','headlight_frame_2')):return 0 if name.endswith('_L') else 1
+        if name in known[2:] and mat=='svg70_brakelight_tail':return 2 if name.endswith('_L') else 3
+        return -1
+    # Generic mods: require BOTH an unambiguous emitted-light material
+    # meaning and explicit side of an actual lamp mesh/part. No location or
+    # color is used to infer missing semantics. Conflicting/unknown labels
+    # remain unmarked; coordinates are checked separately only as a guard.
+    def tokens(text):
+        text=re.sub(r'([A-Z])([A-Z][a-z])',lambda m:m.group(1)+'_'+m.group(2),str(text));text=re.sub(r'([a-z0-9])([A-Z])',lambda m:m.group(1)+'_'+m.group(2),text)
+        return re.findall(r'[a-z0-9]+',text.casefold())
+    def compact(t):return ''.join(tokens(t))
+    nm,pt,mt=map(compact,(name,part,mat));allnames=nm+'_'+pt+'_'+mt
+    excluded=('fog','indicator','turn','signal','blinker','hazard','reverse','reversing','daytime','drl','parking','marker','third','3rd','chmsl','middle','center','centre')
+    if any(x in allnames for x in excluded):return -1
+    # Glass/housings/frames and chrome are not a light emitter even when
+    # a parent name mentions headlight. Explicit emissive surfaces only.
+    if any(x in mt for x in ('housing','frame','reflector','chrome','plastic','trim','glass','cover','black')):return -1
+    front=any(x in mt for x in ('lowbeam','highbeam','headlightemissive','headlightemit','headlightlight','headlampemissive','headlampemit','headlamplight'))
+    rear=any(x in mt for x in ('brakelight','brakelamp','stoplight','stoplamp'))
+    if front==rear:return -1
+    # A source component must also explicitly be the relevant lamp group.
+    lamps=('headlight','headlamp','frontlight','frontlamp','lowbeam','highbeam') if front else ('taillight','taillamp','rearlight','rearlamp','brakelight','brakelamp','stoplight','stoplamp')
+    if not any(x in nm or x in pt for x in lamps):return -1
+    side=set();axle=set()
+    for value in (name,part):
+        tt=tokens(value);cp=''.join(tt)
+        for t in tt:
+            if t in ('l','left','fl','lf','rl','lr','frontleft','rearleft'):side.add(0)
+            if t in ('r','right','fr','rf','rr','frontright','rearright'):side.add(1)
+            if t in ('fl','lf','fr','rf','front','frontleft','frontright'):axle.add(0)
+            if t in ('rl','lr','rr','rear','rearleft','rearright'):axle.add(1)
+        if cp.endswith('left'):side.add(0)
+        if cp.endswith('right'):side.add(1)
+    if len(side)!=1 or (axle and axle!={0 if front else 1}):return -1
+    return next(iter(side))+(0 if front else 2)
+
+def authored_glowmap_domains(selected,palette,visible_meshes=None):
+    """Only exact selected static source glowMap material associations.
+
+    Lamps share vocabulary across many mods, but triggering functions cannot
+    be guessed by names: reject an entire ambiguous material domain (brake +
+    indicator/running, advanced Lua expressions, conflicting selected owners).
+    Geometry side is determined only from existing source triangles later.
+    No generated luminous points, no fabricated texture and no code evaluation.
+    """
+    front={'lowbeam','highbeam','lowhighbeam','lowbeam_filament','highbeam_filament','lowhighbeam_filament'}
+    rear={'brake','brakelight','brakelights','brake_filament','brakelight_filament','brakelights_filament'}
+    candidates=collections.defaultdict(list)
+    for owner,obj in selected.items():
+        g=obj.get('glowMap') if isinstance(obj,dict) else None
+        if not isinstance(g,dict):continue
+        for key,row in g.items():
+            if not isinstance(key,str) or not key or not isinstance(row,dict):continue
+            fn=row.get('simpleFunction');on=row.get('on');kind=None;triggers=[]
+            if isinstance(fn,dict) and fn and all(isinstance(k,str) and type(v) in (int,float) and math.isfinite(v) and v>=0 for k,v in fn.items()) and any(v>0 for v in fn.values()) and not row.get('advancedFunction'):
+                triggers=sorted(k.casefold() for k in fn)
+                active=set(triggers)
+                kind=0 if active<=front else 1 if active<=rear else None
+            if not isinstance(on,str) or not on or on.casefold()==key.casefold():kind=None
+            candidates[key.casefold()].append((key,owner,kind,str(on or ''),triggers))
+    domains={};visible=collections.defaultdict(list)
+    known=('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')
+    for m in visible_meshes or []:
+        if m.name not in known:visible[m.material.casefold()].append(m)
+    for alias,rows in candidates.items():
+        first=rows[0];same=all((x[0],x[2],x[3],x[4])==(first[0],first[2],first[3],first[4]) for x in rows)
+        if not same or first[2] is None:domains[alias]=None;continue
+        key,owner,kind,on,triggers=first
+        source=palette._resolve(on)
+        # The source control remains a literal claim even if its common 'on'
+        # material is missing. Compatibility may retain the authored domain;
+        # strict reports incomplete emission data. No external asset fetch.
+        proof={'material':key,'owner':owner,'axle':kind,'on_material':on,'triggers':triggers,'on_material_available':source is not None}
+        # Compute emission representability only for an actually retained
+        # optical mesh. Do not fetch textures for dashboard/unused controls.
+        if visible_meshes is not None and any(np.any(proven_glow_triangles(m,proof)>=0) for m in visible.get(alias,[])):
+            allowed,metrics,reason=uniform_emission_proof(palette,source)
+            proof.update(v1_allowed=allowed,emission_evidence=metrics,omission_reason=reason)
+        domains[alias]=proof
+    return domains
+
+
+def uniform_emission_proof(palette,source):
+    # LAMP v1 renders one uniform glow across a tagged source material.
+    # Do NOT use it for nonuniform UV patterns (the old whole-frame bug).
+    # A source-defined constant emitter or wholly bright source map can be
+    # represented as a uniform approximation; otherwise require future UV atlas.
+    if source is None:return False,[],'authored on material unavailable locally'
+    from autoport_materials import _stages
+    metrics=[];emitted=False
+    def positive(v):
+        if type(v) in (int,float):return math.isfinite(v) and v>0
+        return isinstance(v,(list,tuple)) and any(positive(x) for x in v)
+    def enabled(v):return v is True or (type(v) in (int,float) and v>0)
+    for stage in _stages(source.mat):
+        active=enabled(stage.get('emissive')) or enabled(stage.get('glow')) or positive(stage.get('emissiveFactor')) or positive(stage.get('emissiveIntensityNits')) or positive(stage.get('glowFactor'))
+        if not active:continue
+        emitted=True;em=stage.get('emissiveMap');refs=[]
+        if isinstance(em,str) and em:refs.append((em,False))
+        else:
+            # Legacy emissive=true can light the base texture itself.
+            for k in ('baseColorMap','diffuseMap','colorMap'):
+                x=stage.get(k)
+                if isinstance(x,str) and x:refs.append((x,False))
+        opacity=stage.get('opacityMap')
+        if isinstance(opacity,str) and opacity:refs.append((opacity,True))
+        for ref,is_opacity in dict.fromkeys(refs):
+            img=palette.texture(ref,source.file.parent)
+            if img is None:return False,metrics,'authored emission/opacity texture unavailable locally'
+            if is_opacity:
+                # Explicit opacity maps can hide a large portion of a group.
+                alpha=img[:,:,3];rgb=img[:,:,:3].max(2);values=alpha if np.ptp(alpha)>0 else rgb
+            else:values=img[:,:,:3].max(2)
+            observed={'map':ref,'opacity':is_opacity,'min':int(values.min()),'fraction_above_127':float(np.mean(values>=127))}
+            metrics.append(observed)
+            # Only nearly wholly bright maps have a valid uniform approximation;
+            # dark or sparse pattern needs sparse UV + shared atlas, not v1.
+            if observed['min']<50 or observed['fraction_above_127']<.995:return False,metrics,'nonuniform or sparse authored UV emissive/opacity map; requires source UV atlas'
+    if not emitted:return False,metrics,'no resolved positive source emission stage'
+    return True,metrics,None
+
+
+def proven_glow_triangles(mesh,proof):
+    """Source material controls front or rear; actual triangles supply sides.
+
+    Additional component check rules out gauges, licence plates, running
+    lights, trim and mixed signals, even with a headlight-coupled glowMap.
+    The v1 uniform-material path intentionally excludes broad baked/housing/
+    frame/glass domains whose actual emissive UV pattern is not represented.
+    """
+    out=np.full(len(mesh.I),-1,dtype=np.int8)
+    if proof is None or proof.get('v1_allowed') is False:return out
+    def compact(t):return ''.join(re.findall(r'[a-z0-9]+',str(t).casefold()))
+    name=compact(mesh.name);part=compact(mesh.part);mat=compact(mesh.material)
+    excluded=('fog','indicator','turnsignal','povorot','blinker','hazard','reverse','daytime','drl','parking','marker','gabarit','third','3rd','chmsl','middle','centre','center','gauge','dashboard','instrument','plate','interior','intsym','screen')
+    if any(x in (name+'_'+part+'_'+mat) for x in excluded):return out
+    if any(x in name or x in mat for x in ('housing','frame','reflector','chrome','plastic','trim','glass','cover','baked','bake')):return out
+    front=proof['axle']==0
+    lamp_names=('headlight','headlamp','frontlight','frontlamp','lowbeam','highbeam') if front else ('taillight','taillamp','rearlight','rearlamp','brakelight','brakelamp','stoplight','stoplamp')
+    if not any(x in name or x in part for x in lamp_names):return out
+    # Meshes with a shared left/right material can transfer each independently.
+    # Use sign of all triangle corners, never a nearest 3D point or a color guess.
+    tris=mesh.P[mesh.I];axis=-1 if front else 1
+    at_end=np.all(tris[:,:,2]*axis>0,axis=1)
+    out[at_end & np.all(tris[:,:,0]<0,axis=1)]=0 if front else 2
+    out[at_end & np.all(tris[:,:,0]>0,axis=1)]=1 if front else 3
+    return out
+
+
+def verified_bmw_lamp_texture(selected,palette):
+    # Only explicit authored low/high glowMap and both emitted texture stages.
+    # A same-named unrelated material or missing source map is not inferred.
+    expected=('headlight_frame_1','headlight_frame_2')
+    glow=[obj.get('glowMap') for obj in selected.values() if isinstance(obj,dict) and isinstance(obj.get('glowMap'),dict)]
+    images=[]
+    for key in expected:
+        entries=[g[key] for g in glow if key in g]
+        if len(entries)!=1 or not isinstance(entries[0],dict):return None
+        e=entries[0];tr=e.get('simpleFunction',{})
+        if e.get('on')!=key+'_on' or not isinstance(tr,dict) or 'lowbeam' not in tr or 'highbeam' not in tr:return None
+        mat,stages,base=palette._material(e['on'],[.58,.58,.58]);stage=stages[0];ref=stage.get('emissiveMap')
+        if not ref or float(stage.get('emissiveIntensityNits') or 0)<=0:return None
+        img=palette.texture(ref,base)
+        if img is None or img.shape[:2]!=(1024,1024):return None
+        s=img[:,:,:3].astype('f4').max(2)/255
+        lin=np.where(s<=.04045,s/12.92,((s+.055)/1.055)**2.4)
+        images.append(np.flipud(np.rint(lin*255).astype('u1')).copy())
+    if not np.array_equal(images[0],images[1]) or not images[0].any():return None
+    return images[0].tobytes()
+
+
+def lamp_uv_for_lod(m,raw):
+    # Actual source topology LOD retains positions. Resolve only exact original
+    # source vertex positions; use the actual retained normal for seam splits.
+    src=getattr(raw,'source_lamp_uv',None)
+    if src is None or len(src)!=len(raw.P) or not np.isfinite(src).all() or np.min(src)<-1e-5 or np.max(src)>1.00001:return None
+    by={}
+    for i,p in enumerate(raw.P):by.setdefault(tuple(p),[]).append(i)
+    uv=[]
+    for p,n in zip(m.P,m.N):
+        ix=by.get(tuple(p))
+        if ix is None:return None
+        ix=np.asarray(ix,dtype='i4');v=raw.N[ix]@n;can=ix[v>=float(v.max())-1e-5]
+        if len(can)>1 and np.max(np.ptp(src[can],axis=0))>1e-4:return None
+        uv.append(src[can[0]])
+    return np.rint(np.clip(np.asarray(uv),0,1)*65535).astype('<u2')
+
+
+def pack_lamp_metadata(car,groups,extra=None):
+    require(len(groups)==4 and any(len(g) for g in groups),'LAMP requires actual source lens tags')
+    q=bytearray(struct.pack('<II',2 if extra else 1,struct.unpack_from('<I',car,24)[0]//3)+hashlib.sha256(car).digest())
+    for g in groups:q+=struct.pack('<I',len(g))+np.asarray(g,dtype='<u4').tobytes()
+    if extra:
+        uv,tex=extra['uv'],extra['texture'];q+=struct.pack('<I',len(uv))
+        for row in uv:q+=struct.pack('<IHH',*row)
+        x=np.frombuffer(tex,'u1');idx=np.r_[0,np.flatnonzero(x[1:]!=x[:-1])+1,len(x)];runs=[]
+        for a,b in zip(idx[:-1],idx[1:]):
+            n=int(b-a)
+            while n>65535:runs.append((65535,int(x[a])));n-=65535
+            if n:runs.append((n,int(x[a])))
+        q+=struct.pack('<I',len(runs))
+        for count,value in runs:q+=struct.pack('<HB',count,value)
+    validate_lamp_metadata(car,q)
+    return bytes(q)
+
+def validate_lamp_metadata(car,q):
+    require(len(q)>=56,'Short LAMP metadata');version,tri=struct.unpack_from('<II',q)
+    require(version in (1,2) and tri==struct.unpack_from('<I',car,24)[0]//3 and bytes(q[8:40])==hashlib.sha256(car).digest(),'LAMP version, CARB triangle count or digest mismatch')
+    off=40;seen=set();groups=[]
+    for _ in range(4):
+        require(off+4<=len(q),'Truncated LAMP list');n=struct.unpack_from('<I',q,off)[0];off+=4
+        require(n<=tri-len(seen) and n<=(len(q)-off)//4,'LAMP count out of bounds')
+        a=np.frombuffer(q,dtype='<u4',offset=off,count=n);off+=4*n
+        require(np.all(a<tri) and np.all(a[1:]>a[:-1]),'LAMP ordinals must be sorted unique and in range')
+        ids=set(map(int,a));require(not seen.intersection(ids),'LAMP ordinal reused across slots');seen.update(ids);groups.append(a)
+    if version==2:
+        require(off+8<=len(q),'LAMP v2 missing UV/texture')
+        N,B,W,V,I=struct.unpack_from('<5I',car,8);n=struct.unpack_from('<I',q,off)[0];off+=4
+        require(0<n<=V and n<=(len(q)-off-4)//8,'LAMP v2 UV count')
+        uv=np.frombuffer(q,dtype='<u4',count=2*n,offset=off).reshape(-1,2)[:,0];off+=8*n
+        require(np.all(uv<V) and np.all(uv[1:]>uv[:-1]),'LAMP v2 UV range/order')
+        runs=struct.unpack_from('<I',q,off)[0];off+=4;require(0<runs<=(len(q)-off)//3 and off+3*runs==len(q),'LAMP v2 run count')
+        total=0;nonzero=False
+        for _ in range(runs):
+            count,value=struct.unpack_from('<HB',q,off);off+=3;require(count>0,'LAMP v2 zero run');total+=count;nonzero|=value!=0
+        require(total==1024*1024 and nonzero,'LAMP v2 texture length')
+        ix=np.frombuffer(car,'<u4',count=I,offset=28+20*N+24*B+36*W+68*V).reshape(-1,3)
+        marked=np.zeros(V,dtype=bool);marked[uv]=True;cnt=marked[ix].sum(1);m=np.flatnonzero(cnt>0)
+        front=np.concatenate(groups[:2]);require(np.all(cnt[m]==3) and np.all(np.isin(m,front)) and np.array_equal(np.unique(ix[m]),uv),'LAMP v2 UV-to-lens domain mismatch')
+    require(off==len(q) and bool(seen),'Empty or trailing LAMP metadata')
+
+def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None):
     pnodes=np.asarray([n['pos'] for n in rig['nodes']],dtype='f4');zones=np.asarray([n['zone'] for n in rig['nodes']])
     anchor={int(w['anchor']) for w in rig['wheels']}
     base=np.array([i for i,z in enumerate(zones) if z!=4 and i not in anchor],dtype='i4')
@@ -566,7 +804,64 @@ def skin(meshes,rig):
     key=np.column_stack((P.round(5),N.round(3),C.round(3),D))
     _,keep,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
     P=P[keep];N=N[keep];C=C[keep];D=D[keep];I=remap[I]
-    I=I[(I[:,0]!=I[:,1])&(I[:,1]!=I[:,2])&(I[:,2]!=I[:,0])]
+    valid_tri=(I[:,0]!=I[:,1])&(I[:,1]!=I[:,2])&(I[:,2]!=I[:,0])
+    I=I[valid_tri]
+    if lamp_out is not None:
+        lamp_out[:]=[[],[],[],[]]
+        uv_by_mesh={}
+        if lamp_extra is not None:
+            lamp_extra.clear()
+        if lamp_extra is not None and lamp_source and lamp_tex:
+            lookup={(m.name,m.material):m for m in lamp_source if getattr(m,'source_lamp_uv',None) is not None}
+            for k,m in enumerate(meshes):
+                raw=lookup.get((m.name,m.material))
+                if raw is not None:
+                    uv=lamp_uv_for_lod(m,raw)
+                    if uv is not None:uv_by_mesh[k]=uv
+            # Only include the frame materials when all actual frame blocks
+            # have retained proof and their welded vertex domain is exclusive.
+            frames=[k for k,m in enumerate(meshes) if source_lamp_slot(m,True)>=0 and source_lamp_slot(m)<0]
+            if set(frames)!=set(uv_by_mesh):uv_by_mesh.clear()
+            if uv_by_mesh:
+                starts=np.cumsum([0]+[len(m.P) for m in meshes[:-1]])
+                owner=np.zeros(len(remap),dtype=bool)
+                U=np.zeros((len(remap),2),dtype='<u2')
+                for k,uv in uv_by_mesh.items():owner[starts[k]:starts[k]+len(uv)]=True;U[starts[k]:starts[k]+len(uv)]=uv
+                masked=np.unique(remap[owner]);unmasked=np.unique(remap[~owner])
+                if np.intersect1d(masked,unmasked).size or np.any(~owner[keep[masked]]):uv_by_mesh.clear()
+                else:
+                    VU=U[keep[masked]]
+                    # Reject any weld conflict in UV rather than introducing a wrong glow.
+                    forward=np.zeros((len(P),2),dtype='<u2');forward[masked]=VU
+                    if not np.array_equal(forward[remap[owner]],U[owner]):uv_by_mesh.clear()
+                    else:lamp_extra.update(uv=np.column_stack((masked,VU)).astype(int).tolist(),texture=lamp_tex)
+        # Keep the byte-identical tested BMW lens/UV mapping. For other
+        # models, an existing explicit glowMap record has precedence over a
+        # material-name heuristic, including its negative/ambiguous result.
+        known=('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')
+        blocks=[];records=[]
+        for k,m in enumerate(meshes):
+            tag=source_lamp_slot(m,k in uv_by_mesh);key=m.material.casefold()
+            if m.name not in known and glow_domains is not None and key in glow_domains:
+                proof=glow_domains[key];q=proven_glow_triangles(m,proof)
+                count=[int(np.count_nonzero(q==i)) for i in range(4)]
+                if sum(count):records.append({**proof,'mesh':m.name,'part':m.part,'triangles_before_weld_filter':count})
+            else:q=np.full(len(m.I),tag,dtype=np.int8)
+            blocks.append(q)
+        if glow_evidence is not None:
+            glow_evidence.clear();glow_evidence.extend(records)
+        if any(np.any(q>=0) for q in blocks):
+            # Actual raw triangle list concatenated in the same mesh order,
+            # welded by remap, filtered by valid_tri; no guessed surface.
+            labels=np.concatenate(blocks)[valid_tri]
+            for k in range(4):
+                ordinals=np.flatnonzero(labels==k)
+                if len(ordinals):
+                    # Confirm the existing source left/right/front/rear
+                    # labels agree with engine coordinates; omit a malformed
+                    # source label rather than guessing another slot.
+                    xyz=P[I[ordinals]];sx=1 if k&1 else -1;sz=1 if k>=2 else -1
+                    if np.all(xyz[:,:,0]*sx>0) and np.all(xyz[:,:,2]*sz>0):lamp_out[k]=ordinals.astype(int).tolist()
     require(len(P)<=120000 and len(I)<=200000,f'Mobile mesh limit: actual {len(P)} vertices / {len(I)} triangles, caps 120k / 200k')
     ids=np.zeros((len(P),4),dtype='i4');weights=np.zeros((len(P),4),dtype='f4')
     for domain in np.unique(D):
@@ -604,6 +899,7 @@ def validate_chunks(chunks):
     magic,version,N,B,W,V,I=struct.unpack_from('<4s6I',car)
     require(magic==b'SCAR' and version==1 and 4<=N<=512 and B<=16384 and 2<=W<=12 and 0<V<=120000 and 3<=I<=600000 and I%3==0,'SCAR mobile count limits')
     require(len(car)==28+20*N+24*B+36*W+68*V+4*I,'SCAR payload size')
+    if b'LAMP' in chunks:validate_lamp_metadata(car,chunks[b'LAMP'])
     if b'WHEL' in chunks:
         q=chunks[b'WHEL'];require(len(q)>=16,'Short WHEL')
         magic,version,V,I=struct.unpack_from('<4sIII',q)
@@ -630,7 +926,7 @@ def validate_chunks(chunks):
 def pack_sspk(chunks):
     validate_chunks(chunks)
     # Stable chunk ordering for deterministic local conversions.
-    order=[k for k in (b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI') if k in chunks]
+    order=[k for k in (b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI',b'LAMP') if k in chunks]
     size=8+sum(12+len(chunks[k]) for k in order)
     require(size<=MAX_PACKAGE,'SSPK package exceeds 64 MiB')
     result=bytearray(struct.pack('<4sHH',b'SSPK',1,len(order)))
@@ -639,7 +935,7 @@ def pack_sspk(chunks):
     return bytes(result)
 def unpack_sspk(data):
     require(8<=len(data)<=MAX_PACKAGE,'SSPK size limit');magic,v,n=struct.unpack_from('<4sHH',data)
-    require(magic==b'SSPK' and v==1 and 2<=n<=5,'SSPK header')
+    require(magic==b'SSPK' and v==1 and 2<=n<=6,'SSPK header')
     p=8;c={}
     for _ in range(n):
         require(p+12<=len(data),'Truncated SSPK record')
@@ -662,12 +958,33 @@ def source_audio_bank(selected,source_root,files,notes):
     try:return build_audio(source_root,files,names,load_relaxed)
     except (ValueError,OSError,KeyError,TypeError,struct.error,wave.Error) as e:
         notes.add('Audio omitted: '+str(e));return None,None
-def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audio=False,mass_regularization=.5):
+def explicit_config_mass(vdir,files,pc,notes):
+    # Never infer a unit from model name, class, a bare number, or online data.
+    candidates=[f for f in files if f.parent==vdir and f.name.casefold()==('info_'+pc+'.json').casefold()]
+    if len(candidates)!=1:return None,None
+    try:meta=load_relaxed(candidates[0])
+    except (ValueError,TypeError,UnicodeError,OSError):return None,None
+    if not isinstance(meta,dict):return None,None
+    weights=[]
+    keys=('Weight (kg)','weight_kg','mass_kg')
+    for key in keys:
+        if key in meta:weights.append(meta[key])
+    unit=meta.get('WeightUnit',meta.get('weightUnit',meta.get('weight_unit','')))
+    if isinstance(unit,str) and unit.strip().casefold()=='kg' and 'Weight' in meta:weights.append(meta['Weight'])
+    if not weights:return None,None
+    if any(type(x) not in (int,float) or not math.isfinite(x) or not 520<=x<=8500 for x in weights) or max(weights)-min(weights)>1e-4:
+        notes.add('Explicit selected configuration mass metadata has invalid/conflicting kg values; source node estimate retained')
+        return None,None
+    return float(weights[0]),'exact selected '+candidates[0].name+' explicit kg metadata'
+
+
+def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audio=False,mass_regularization=.5,lamp_uv=False,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None):
     """Return (SSPK bytes, JSON-serializable provenance and warning report).
     The input is a local path. For ZIP, safe ephemeral staging is deleted before return.
     """
     require(isinstance(triangle_budget,int) and 5000<=triangle_budget<=150000,'Triangle budget 5000..150000 required')
     require(isinstance(mass_regularization,(float,int)) and not isinstance(mass_regularization,bool) and math.isfinite(mass_regularization) and 0<=mass_regularization<=1,'Mass regularization must be finite 0..1')
+    require(type(lamp_uv) is bool,'lamp_uv must be a boolean (opt-in for SteelSpring 0.4.1+)')
     mass_regularization=float(mass_regularization)
     source=pathlib.Path(source);notes=set()
     with input_tree(source) as (root,files,input_report):
@@ -806,7 +1123,9 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 positions=positions[ids]
             geometry['meshes'].append({'name':name,'part':part,'positions':positions})
         from autoport_rig import build_rig,pack_powertrain
-        try:rig,pwr,warnings=build_rig(selected,cfg,geometry,source_axes='beamng',mass_regularization=mass_regularization)
+        if reference_mass_kg is None and mass_calibration_delta is None:
+            reference_mass_kg,mass_reference_source=explicit_config_mass(vdir,files,pc,notes)
+        try:rig,pwr,warnings=build_rig(selected,cfg,geometry,source_axes='beamng',mass_regularization=mass_regularization,reference_mass_kg=reference_mass_kg,mass_calibration_delta=mass_calibration_delta,mass_reference_source=mass_reference_source)
         except ValueError as exc:
             if 'Unsupported vehicle dimensions' in str(exc):
                 top=max(body,key=lambda m:float(m.P[:,1].max()));bottom=min(body,key=lambda m:float(m.P[:,1].min()))
@@ -821,15 +1140,17 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         # A retry starts from untouched source topology, never cascades a
         # second simplifier over an already simplified exterior mesh. If
         # conservative quality cannot fit the mobile caps, reject the port.
+        lamp_lists=[];lamp_extra={};glow_evidence=[];glow_domains=authored_glowmap_domains(selected,pal,raw_body)
+        lamp_tex=verified_bmw_lamp_texture(selected,pal) if lamp_uv and any(getattr(m,'source_lamp_uv',None) is not None for m in raw_body) else None
         try:
-            verts,inds=skin(body,rig)
+            verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence)
         except AutoPortError as exc:
             if 'Mobile mesh limit' not in str(exc):raise
             retry_budget=max(5000,round(triangle_budget*.60))
             notes.add(f'Conservative LOD source retry at target {retry_budget}; mobile limits apply after skin welding')
             lod_quality=[]
             body=simplify_meshes(raw_body,retry_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)
-            try:verts,inds=skin(body,rig)
+            try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence)
 
             except AutoPortError as second:
                 if 'Mobile mesh limit' not in str(second):raise
@@ -838,7 +1159,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 ratio=min(.78,112000/int(hit[1]),188000/int(hit[2]))*.86 if hit else .62
                 notes.add('Ordinary source paint LOD over mobile limit; attempting normal/color-aware gated contractions: '+str(second))
                 body=shading_preserving_relief(body,notes,lod_quality,ratio)
-                try:verts,inds=skin(body,rig)
+                try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence)
                 except AutoPortError as third:
                     if 'Mobile mesh limit' not in str(third):raise
                     raise AutoPortError('Source-preserving normal-aware LOD exceeds mobile caps; further model-specific tuning needed: '+str(third)) from third
@@ -846,6 +1167,9 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         car=binary(rig,verts,inds)
         display=label(info,vdir,pc)
         chunks={b'NAME':display.encode('utf-8'),b'CARB':car}
+        if any(lamp_lists):chunks[b'LAMP']=pack_lamp_metadata(car,lamp_lists,lamp_extra or None)
+        lamp_counts=[len(g) for g in lamp_lists] if any(lamp_lists) else [0]*4
+        lamp_report=dict(version=2 if lamp_extra and b'LAMP' in chunks else 1 if b'LAMP' in chunks else 0,triangles=lamp_counts,source_uv_vertices=len(lamp_extra.get('uv',[])),source_mask_bytes=len(lamp_extra.get('texture',b'')),source_mask_sha256=hashlib.sha256(lamp_extra['texture']).hexdigest() if lamp_extra.get('texture') else None,authored_glowmap_domains=glow_evidence,omitted_glowmap_domains=[x for x in glow_domains.values() if x and x.get('v1_allowed') is False],glowmap_unambiguous_domain_count=sum(x is not None for x in glow_domains.values()),glowmap_excluded_domain_count=sum(x is None for x in glow_domains.values()),representation='v2 exact retained source UV mask' if lamp_extra else 'v1 uniform tagged material domain; authored glow texture and individual high/low controls are not stored' if b'LAMP' in chunks else 'no verified retained lamp domain')
         if wraw is not None:chunks[b'WHEL']=wraw
         if pwr and pwr.get('enabled',True):chunks[b'PWR1']=pack_powertrain(pwr)
         else:notes.add('No supported source powertrain curve/gears; runtime basic fallback')
@@ -863,7 +1187,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 'lod_quality':lod_quality,'rig':{'nodes':len(rig['nodes']),'beams':len(rig['beams']),'wheels':len(rig['wheels']),
                 'source_fit_metadata':rig.get('autoport_report',rig.get('qa',rig.get('provenance',{}))),'part_groups':{str(k):len(v) for k,v in rig.get('part_groups',{}).items()},
                 'mass_kg':sum(float(n['mass']) for n in rig['nodes'])},
-                'wheel_mesh':wreport,'geometry_wheel_centers':wcenters,'literal_source_hubs_before_offset':source_hubs,'powertrain':pwr,'audio':audio,'include_audio_requested':bool(include_audio),
+                'lamps':lamp_report,'wheel_mesh':wreport,'geometry_wheel_centers':wcenters,'literal_source_hubs_before_offset':source_hubs,'powertrain':pwr,'audio':audio,'include_audio_requested':bool(include_audio),
                 'chunks':{k.decode():{'bytes':len(v),'sha256':hashlib.sha256(v).hexdigest()} for k,v in chunks.items()},
                 'bytes':len(pack),'sha256':hashlib.sha256(pack).hexdigest(),'warnings':sorted(notes),
                 'limitations':['Only local static supported geometry and JBeam numeric data; not a BeamNG runtime or equivalent solver.',
@@ -876,14 +1200,14 @@ def main(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('source',type=pathlib.Path);ap.add_argument('--vehicle');ap.add_argument('--config')
     ap.add_argument('--out',type=pathlib.Path,required=True);ap.add_argument('--report',type=pathlib.Path)
-    ap.add_argument('--triangle-budget',type=int,default=70000);ap.add_argument('--include-audio',action='store_true');ap.add_argument('--mass-regularization',type=float,default=.5)
+    ap.add_argument('--triangle-budget',type=int,default=70000);ap.add_argument('--include-audio',action='store_true');ap.add_argument('--mass-regularization',type=float,default=.5);ap.add_argument('--lamp-uv',action='store_true',help='Opt into source UV LAMP v2 for SteelSpring 0.4.1+; default old v1 compatible')
     args=ap.parse_args(argv);target=args.out.resolve();src=args.source.resolve()
     require(target.suffix.lower()=='.sspk','Output must end in .sspk')
     require(not (src.is_dir() and target.is_relative_to(src)) and target!=src,'Output must not overwrite/enter source mod')
     report=(args.report or target.with_suffix('.json')).resolve()
     require(report!=target and report!=src and not(src.is_dir() and report.is_relative_to(src)),'Report must be outside source and package')
     require(not target.exists() and not report.exists(),'Refusing to overwrite an existing output or report; choose a fresh path')
-    blob,result=convert(src,vehicle=args.vehicle,config=args.config,triangle_budget=args.triangle_budget,include_audio=args.include_audio,mass_regularization=args.mass_regularization)
+    blob,result=convert(src,vehicle=args.vehicle,config=args.config,triangle_budget=args.triangle_budget,include_audio=args.include_audio,mass_regularization=args.mass_regularization,lamp_uv=args.lamp_uv)
     target.parent.mkdir(parents=True,exist_ok=True);report.parent.mkdir(parents=True,exist_ok=True)
     with target.open('xb') as f:f.write(blob)
     with report.open('x',encoding='utf-8') as f:json.dump(result,f,ensure_ascii=False,indent=2)

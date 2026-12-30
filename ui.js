@@ -40,7 +40,7 @@
     el.cancel.hidden = true;
     el.pick.disabled = !supported;
     catalogEls.panel.inert = false;
-    $("audioOption").disabled = false;$("compatOption").disabled=false;$("assetInputs").disabled=false;
+    $("audioOption").disabled = false;$("compatOption").disabled=false;$("assetInputs").disabled=false;$("engineTarget").disabled=false;$("referenceMass").disabled=false;
     el.start.disabled = !canStart();if(el.scan)el.scan.disabled=!file||!supported;
   }
   function releaseOutput() {
@@ -58,6 +58,7 @@
     const token = ++selectRequest;
     releaseOutput();
     resetCatalog();
+    $("referenceMass").value=""; // A measured mass belongs only to its own vehicle.
     file = null;
     el.error.hidden = true;
     el.progress.hidden = true;
@@ -234,6 +235,11 @@
     reportList("Перенесённые комплектации",good.map(v => {
       if (!v || typeof v !== "object") return v;
       const meta = [];
+      if(v.lamps?.version===2)meta.push(`оптика UV (${v.lamps.source_uv_vertices} вершин)`);
+      else if(v.lamps?.version===1)meta.push("оптика v1");else meta.push("нет подтверждённой оптики");
+      if(v.lamps?.omitted_glowmap_domains?.length)meta.push("UV: пропущено "+v.lamps.omitted_glowmap_domains.length);
+      meta.push(v.source_audio?"родной звук":"без родного звука");
+      if(v.mass_calibration)meta.push(`калибровка массы ${v.mass_calibration.delta_kg>=0?"+":""}${Math.round(v.mass_calibration.delta_kg)} кг`);
       if (Number.isFinite(v.mass_kg)) meta.push(`${Math.round(v.mass_kg)} кг`);
       if (Number.isFinite(v.triangles)) meta.push(`${Math.round(v.triangles).toLocaleString("ru-RU")} треуг.`);
       if (Number.isFinite(v.source_nodes)&&Number.isFinite(v.nodes)) meta.push(`узлы ${v.source_nodes} → ${v.nodes}`);
@@ -298,11 +304,11 @@
     releaseOutput();
     el.error.hidden = true;
     el.start.disabled = true; if(el.scan)el.scan.disabled=true; el.pick.disabled = true; el.cancel.hidden = false;
-    catalogEls.panel.inert = true;$("audioOption").disabled=true;$("compatOption").disabled=true;$("assetInputs").disabled=true;
+    catalogEls.panel.inert = true;$("audioOption").disabled=true;$("compatOption").disabled=true;$("assetInputs").disabled=true;$("engineTarget").disabled=true;$("referenceMass").disabled=true;
     progress({stage:"init",message:"Запускаем обработчик в фоне. Первый запуск может занять время."});
     el.progress.scrollIntoView({block:"nearest",behavior:"instant"});
     try {
-      const worker = new Worker("./worker.js");
+      const worker = new Worker("./worker.js?v=6.0.0");
       activeWorker = worker;
       worker.onerror = event => {
         if (id !== generation) return;
@@ -325,7 +331,8 @@
           abortWithError(e.message || String(e));
         }
       };
-      const options={quality_policy:$('compatOption').checked?'compatibility':'strict',include_audio:$("audioOption").checked};
+      const options={quality_policy:$('compatOption').checked?'compatibility':'strict',include_audio:$("audioOption").checked,engine_target:$("engineTarget").value};
+      const ref=$("referenceMass");if(mode==="convert"&&ref.value.trim()!==""){const m=Number(ref.value);if(!Number.isFinite(m)||m<520||m>8500)throw Error("Контрольная масса должна быть от 520 до 8500 кг.");options.reference_mass_kg=m;}
       if(chosenVehicle)options.vehicle=chosenVehicle;
       if(chosenConfigs)options.configs=chosenConfigs.slice();
       worker.postMessage({type:mode,file,options,dependencies:mode==="convert"?Array.from($("assetInputs").files||[]):[]});

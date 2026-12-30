@@ -155,12 +155,13 @@ def write_family(path,name,count,parts):
 
 def _profile(config,settings):
     need(isinstance(settings,dict),'Expected a JSON profile object for '+config)
-    need(not(set(settings)-{'name','triangle_budget','mass_regularization','include_audio'}),'Unknown profile option: '+config)
-    p={'triangle_budget':85000,'mass_regularization':.5,'include_audio':False,**settings}
+    need(not(set(settings)-{'name','triangle_budget','mass_regularization','include_audio','lamp_uv'}),'Unknown profile option: '+config)
+    p={'triangle_budget':85000,'mass_regularization':.5,'include_audio':False,'lamp_uv':False,**settings}
     need(type(p['triangle_budget']) is int and 5000<=p['triangle_budget']<=150000,'Triangle budget: '+config)
     m=p['mass_regularization']
     need(type(m) in (float,int) and math.isfinite(m) and 0<=m<=1,'Mass regularization: '+config)
     need(type(p['include_audio']) is bool,'Boolean include_audio required: '+config)
+    need(type(p['lamp_uv']) is bool,'Boolean lamp_uv required: '+config)
     if 'name' in p:
         need(type(p['name']) is str,'Expected a string display name')
         string(p['name'].encode('utf-8'))

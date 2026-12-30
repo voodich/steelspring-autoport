@@ -61,7 +61,7 @@ def paint_material(material):
     return any(k in material.lower() for k in ('paint','body_color','bodycolour'))
 
 
-def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False):
+def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False,lamp_uv_out=None):
     """Weld exporter splits by exact spatial position and retained UV seams.
     Only average source normals within a coherent smoothing cluster; hard
     creases/opposite faces stay split. Unlike spatial LOD clustering, vertex
@@ -86,7 +86,12 @@ def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False):
     Nsum=np.column_stack([np.bincount(rev,weights=N[:,j],minlength=tot) for j in range(3)])
     NN=unit_norm(Nsum);bad=np.linalg.norm(Nsum,axis=1)<1e-8;NN[bad]=N[chosen[bad]]
     CC=np.column_stack([np.bincount(rev,weights=C[:,j],minlength=tot)/occ for j in range(3)]).astype('f4')
-    return clean_mesh(P[chosen],NN,CC,rev[I])
+    rr=clean_mesh(P[chosen],NN,CC,rev[I])
+    if lamp_uv_out is not None and rr is not None and U is not None:
+        Q=P[chosen];T=rev[I];pts=Q[T];keep=(T[:,0]!=T[:,1])&(T[:,1]!=T[:,2])&(T[:,2]!=T[:,0]);keep &= np.linalg.norm(np.cross(pts[:,1]-pts[:,0],pts[:,2]-pts[:,0]),axis=1)>1e-10
+        used=np.unique(T[keep]);need(np.array_equal(Q[used].astype('f4'),rr[0]),'Lamp UV inconsistent with source weld')
+        lamp_uv_out.append(U[chosen[used]].astype('f4'))
+    return rr
 
 from autoport_materials import MaterialPalette,safe_texture_ref
 def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,explicit_mounts=None):
@@ -263,12 +268,15 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             # A broad painted panel needs the actual authored shading. The
             # old relaxed directional merge averaged up to 56-degree corner
             # normals; this produced facets on formerly smooth doors/quarters.
+            lamp_uv=[] if name in ('svg70_headlight_L','svg70_headlight_R') and part==name and mat in ('headlight_frame_1','headlight_frame_2') else None
             if paint_material(mat) and not wheel:
                 res=weld(P,N if N is not None else normals(P,inv),C,inv)
             else:
-                res=weld_source(P,N,C,inv,U,textured=textured,smooth=smooth)
+                res=weld_source(P,N,C,inv,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv)
             if res:
-                output.append(Mesh(name,part,mat,*res,wheel));mesh_count+=1
+                m=Mesh(name,part,mat,*res,wheel)
+                if lamp_uv:m.source_lamp_uv=lamp_uv[0]
+                output.append(m);mesh_count+=1
     visual=root.find(ns+'scene/'+ns+'instance_visual_scene')
     scenes=root.findall('.//'+ns+'visual_scene')
     if visual is not None:scenes=[q for q in scenes if q.get('id')==local(visual.get('url'))]
