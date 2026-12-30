@@ -47,7 +47,7 @@ def safe_name(label):
     return label
 
 def validate_options(options):
-    if not isinstance(options,dict) or not set(options)<= {'vehicle','configs','triangle_budget','include_audio','mass_regularization','quality_policy','engine_target','reference_mass_kg'}:raise ValueError('Unknown converter options')
+    if not isinstance(options,dict) or not set(options)<= {'vehicle','configs','triangle_budget','include_audio','mass_regularization','quality_policy','engine_target','reference_mass_kg','allow_partial_exact'}:raise ValueError('Unknown converter options')
     vehicle=options.get('vehicle')
     if vehicle is not None and not isinstance(vehicle,str):raise ValueError('Invalid vehicle ID')
     wanted=options.get('configs')
@@ -62,6 +62,8 @@ def validate_options(options):
     if type(mass) not in (int,float) or not math.isfinite(mass) or not 0<=mass<=1:raise ValueError('Invalid mass regularization')
     policy=options.get('quality_policy','strict')
     if policy not in ('strict','compatibility'):raise ValueError('Unknown quality policy')
+    allow_partial_exact=options.get('allow_partial_exact',False)
+    if type(allow_partial_exact) is not bool or (allow_partial_exact and policy!='strict'):raise ValueError('Partial exact export requires explicit strict policy')
     target=options.get('engine_target','0.4.1')
     if target not in ('0.4.0','0.4.1'):raise ValueError('Unknown engine target')
     reference=options.get('reference_mass_kg')
@@ -107,6 +109,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
     if source==out_dir or source.is_dir() and out_dir.is_relative_to(source):raise ValueError('Choose a destination outside the source')
     if out_dir.exists():raise ValueError('Choose a fresh output directory')
     vehicle,wanted,budget,include,mass,policy,target,reference=validate_options(options or {})
+    allow_partial_exact=(options or {}).get("allow_partial_exact",False)
     progress(callback,'extract','ZIP: имена, размеры и целостность структуры; без полной распаковки в RAM',8)
     start=time.monotonic()
     with source_overlay.input_with_assets(source,dependencies,vehicle) as (root,files,info):
@@ -131,7 +134,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
           'input':info,'warnings':['Physics is source-derived node/beam/slot reduction and numeric driveline; not a 1:1 BeamNG solver.',
           'Paint normals and topology retained; colors are baked from available local materials, not full source PBR. The game provides lighting/shadows.',
           'Unavailable base-game assets, nonliteral JBeam expressions, scripts/controllers, unsupported chassis layouts and missing audio are reported, never executed or fetched.'],
-          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'engine_target':target,'converter_build':'Pages 6.0.1','manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
+          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.0.2','manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
         fingerprints={};parts=[];calibration_delta=None;total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
         progress(callback,'scan',f"Найдено {len(available)} комплектаций; выбранных {len(selected)}",12,configCount=len(selected))
         # One converter at a time; per-variant output staged locally, not retained as Python objects.
@@ -203,7 +206,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                 progress(callback,'convert',f"{i+1}/{len(selected)} · {name}: {'OK' if report['supported'] and report['supported'][-1]['id']==cfg else 'не поддерживается'}",12+78*(i+1)/len(selected),
                          current=i+1,total=len(selected),config=cfg,supported=len(parts),failed=len(report['failed']))
             report['partial']=bool(report['failed']);report['capacity_excluded']=[x['id'] for x in report['failed'] if x.get('status')=='capacity']
-            if policy=='strict' and report['failed']:
+            if policy=='strict' and report['failed'] and not allow_partial_exact:
                 raise ConversionFailed(report,'Строгая проверка: пакет не создан. Исправь отмеченные зависимости или выбери только прошедшие комплектации.')
             if not parts:raise ConversionFailed(report,'Ни одна конфигурация не прошла проверку. Смотрите причины.')
             progress(callback,'validate','Сборка файла, контроль CRC и каждого SSPK',92)

@@ -29,7 +29,7 @@
     return `${(mb / 1024).toLocaleString("ru-RU",{maximumFractionDigits:2})} ГБ`;
   };
   function error(title, description) {
-    $("errorReport").hidden=true;$("qualityRecovery").hidden=true;compatibleRetry=null;
+    $("errorReport").hidden=true;$("errorFailures").hidden=true;$("qualityRecovery").hidden=true;compatibleRetry=null;
     el.errorTitle.textContent = title;
     el.errorText.textContent = description;
     el.error.hidden = false;
@@ -42,7 +42,7 @@
     el.cancel.hidden = true;
     el.pick.disabled = !supported;
     catalogEls.panel.inert = false;
-    $("audioOption").disabled = false;$("compatOption").disabled=false;$("assetInputs").disabled=false;$("engineTarget").disabled=false;$("referenceMass").disabled=false;
+    $("audioOption").disabled = false;$("compatOption").disabled=false;$("strictOption").disabled=false;$("assetInputs").disabled=false;$("engineTarget").disabled=false;$("referenceMass").disabled=false;
     el.start.disabled = !canStart();if(el.scan)el.scan.disabled=!file||!supported;
   }
   function releaseOutput() {
@@ -52,7 +52,7 @@
     el.download.removeAttribute("href");
     el.reportDownload.removeAttribute("href");
     $("errorReportDownload").removeAttribute("href");$("errorReport").hidden=true;
-    el.result.hidden = true;$("qualityRecovery").hidden=true;compatibleRetry=null;
+    el.result.hidden = true;$("exportNotice").hidden=true;$("exportFailures").hidden=true;$("errorFailures").hidden=true;$("qualityRecovery").hidden=true;compatibleRetry=null;
   }
   let selectRequest = 0;
   async function selectFile(next) {
@@ -201,6 +201,18 @@
     }
     return String(value ?? "");
   }
+  function showRejected(id,bad) {
+    const details=$(id), list=details.querySelector("ul");list.replaceChildren();
+    details.hidden=bad.length===0;details.open=true;
+    details.querySelector("summary").textContent=`Не вошли в пакет: ${bad.length}`;
+    const statuses={quality:"не хватает исходных данных",capacity:"лимит пакета",unsupported:"не поддерживается"};
+    for(const v of bad){
+      const li=document.createElement("li"), name=document.createElement("b"), reason=document.createElement("span");
+      name.textContent=v?.name||v?.id||"Комплектация";
+      reason.textContent=(statuses[v?.status]?statuses[v.status]+": ":"")+friendlyReason(v?.error||v?.reason||v?.message||asText(v));
+      li.append(name,reason);list.append(li);
+    }
+  }
   function reportList(heading, values, warning = false) {
     if (!values.length) return;
     const h = document.createElement("h3");
@@ -236,7 +248,7 @@
     el.reportOverview.replaceChildren(counters);
     reportList("Перенесённые комплектации",good.map(v => {
       if (!v || typeof v !== "object") return v;
-      const meta = [];
+      const meta = [v.quality==="source-checked"?"исходные данные проверены":"приближённо ("+normArray(v.quality_issues).length+" ограничений)"];
       if(v.lamps?.version===2)meta.push(`оптика UV (${v.lamps.source_uv_vertices} вершин)`);
       else if(v.lamps?.version===1)meta.push("оптика v1");else meta.push("нет подтверждённой оптики");
       if(v.lamps?.omitted_glowmap_domains?.length)meta.push("UV: пропущено "+v.lamps.omitted_glowmap_domains.length);
@@ -250,7 +262,7 @@
       return (v.name || v.id || "Комплектация") + (meta.length ? " · " + meta.join(" · ") : "");
     }));
     reportList("Чем перенос отличается от оригинала",[...new Set(good.flatMap(v=>normArray(v.target_adaptations)))],true);
-    reportList("Не удалось перенести",bad,true);
+    showRejected("exportFailures",bad);
     reportList("Что пришлось заменить",good.flatMap(v=>normArray(v.quality_issues).map(q=>(v.name||v.id)+": "+q.message+(q.detail?" · "+q.detail:""))),true);
     const variantWarnings = good.flatMap(v => normArray(v?.warnings).map(w => `${v.name || v.id || "Комплектация"}: ${asText(w)}`));
     reportList("Ограничения и предупреждения",[...warnings,...variantWarnings],true);
@@ -265,6 +277,16 @@
     const badge = el.result.querySelector(".tag");
     badge.className = "tag" + (partial ? " warning" : " success");
     badge.textContent = partial ? "С ОГРАНИЧЕНИЯМИ" : "ИСТОЧНИКИ ПРОВЕРЕНЫ";
+    const approximate=good.filter(v=>v.quality!=="source-checked").length;
+    const notice=$("exportNotice");notice.hidden=!partial;
+    if(partial){
+      notice.textContent=`В пакет вошли ${good.length} из ${requested} выбранных комплектаций.`+
+        (approximate?` Приближённых: ${approximate}. Это не точные копии BeamNG.`:" Все включённые прошли проверку исходных данных.")+
+        (bad.length?` Не вошли: ${bad.length}; смотри причины ниже.`:"")+
+        " Нажимая «Скачать», ты выбираешь именно этот результат с указанными ограничениями.";
+      const extension=/\.sspk$/i.test(el.download.download)?"SSPK":"SSPF";
+      el.download.firstChild.nodeValue=`Скачать ${good.length} из ${requested} · ${extension} `;
+    }
   }
   function finish(data) {
     if (!(data.blob instanceof Blob) || !data.blob.size) throw Error("Конвертер не вернул готовый файл.");
@@ -289,8 +311,12 @@
   function showQualityRecovery(report,request) {
     if(!request||request.file!==file||request.options.quality_policy!=="strict")return;
     const failed=normArray(report.failed), recoverable=failed.filter(v=>v.status==="quality");
-    if(!recoverable.length)return;
+    const good=normArray(report.supported);
+    if(!recoverable.length&&!good.length)return;
     compatibleRetry=request;
+    $("compatRecoveryText").hidden=!recoverable.length;$("retryCompatible").hidden=!recoverable.length;
+    $("exactRecoveryText").hidden=!good.length;$("retryExact").hidden=!good.length;
+    $("retryExact").textContent=`Собрать строго прошедшие ${good.length} из ${normArray(report.requested).length}`;
     const container=$("qualityEvidence");container.replaceChildren();
     for(const variant of recoverable){
       const details=document.createElement("details"),label=document.createElement("summary");
@@ -314,7 +340,8 @@
     el.progress.hidden = true;
     error("Не удалось завершить конвертацию", message);
     if(report&&typeof report==="object"){
-      const failures=normArray(report.failed).slice(0,3);if(failures.length)el.errorText.textContent=message+" "+failures.map(v=>(v.name||v.id)+": "+friendlyReason(v.error)).join(" • ");
+      const failures=normArray(report.failed);
+      if(failures.length){el.errorText.textContent=message+` Прошли: ${normArray(report.supported).length} из ${normArray(report.requested).length}; отклонено: ${failures.length}.`;showRejected("errorFailures",failures);}
       const hints=[...new Set(normArray(report.failed).flatMap(v=>normArray(v.source_evidence?.local_archive_hints).filter(x=>x.local_archive_hint).map(x=>x.required_folder+" (например, "+x.local_archive_hint+")")))];
       if(hints.length)el.errorText.textContent+=" Нужны исходные ресурсы по путям: "+hints.slice(0,5).join(", ")+".";
       const raw=JSON.stringify(report,null,2);$("errorReportText").textContent=raw;
@@ -324,17 +351,17 @@
       showQualityRecovery(report,request);
     }
   }
-  function start(mode="convert",retry=null) {
+  function start(mode="convert",retry=null,retryPolicy="compatibility") {
     if ((retry?(!file||retry.file!==file||!supported):(mode==="scan"?(!file||!supported):!canStart())) || activeWorker) return;
     const id = ++generation;
     releaseOutput();
     el.error.hidden = true;
     el.start.disabled = true; if(el.scan)el.scan.disabled=true; el.pick.disabled = true; el.cancel.hidden = false;
-    catalogEls.panel.inert = true;$("audioOption").disabled=true;$("compatOption").disabled=true;$("assetInputs").disabled=true;$("engineTarget").disabled=true;$("referenceMass").disabled=true;
+    catalogEls.panel.inert = true;$("audioOption").disabled=true;$("compatOption").disabled=true;$("strictOption").disabled=true;$("assetInputs").disabled=true;$("engineTarget").disabled=true;$("referenceMass").disabled=true;
     progress({stage:"init",message:"Запускаем обработчик в фоне. Первый запуск может занять время."});
     el.progress.scrollIntoView({block:"nearest",behavior:"instant"});
     try {
-      const worker = new Worker("./worker.js?v=6.0.1");
+      const worker = new Worker("./worker.js?v=6.0.2");
       activeWorker = worker;
       worker.onerror = event => {
         if (id !== generation) return;
@@ -361,8 +388,12 @@
       const ref=$("referenceMass");if(!retry&&mode==="convert"&&ref.value.trim()!==""){const m=Number(ref.value);if(!Number.isFinite(m)||m<520||m>8500)throw Error("Контрольная масса должна быть от 520 до 8500 кг.");options.reference_mass_kg=m;}
       if(chosenVehicle)options.vehicle=chosenVehicle;
       if(chosenConfigs)options.configs=chosenConfigs.slice();
-      const request=retry?{type:"convert",file:retry.file,options:{...retry.options,quality_policy:"compatibility"},dependencies:retry.dependencies.slice()}
-        :{type:mode,file,options,dependencies:mode==="convert"?Array.from($("assetInputs").files||[]):[]};
+      let request;
+      if(retry){
+        const retryOptions={...retry.options,quality_policy:retryPolicy};
+        if(retryPolicy==="strict")retryOptions.allow_partial_exact=true;else delete retryOptions.allow_partial_exact;
+        request={type:"convert",file:retry.file,options:retryOptions,dependencies:retry.dependencies.slice()};
+      }else request={type:mode,file,options,dependencies:mode==="convert"?Array.from($("assetInputs").files||[]):[]};
       currentRequest=request;
       worker.postMessage(request);
     } catch (e) {
@@ -383,7 +414,17 @@
     if (next) selectFile(next);
   });
   function clearCompatibilityRetry(){compatibleRetry=null;$("qualityRecovery").hidden=true;}
-  for(const field of [$("audioOption"),$("compatOption"),$("assetInputs"),$("engineTarget"),$("referenceMass"),catalogEls.panel]){
+  function updateQualityPolicy(){
+    const compatible=$("compatOption").checked;
+    $("qualityPolicyWarning").textContent=compatible?
+      "Важно: совместимый режим допускает приближённые массу, физику, материалы и другие отсутствующие исходные данные. Неподдерживаемые машины и комплектации не попадут в пакет; все причины будут указаны. Это не перенос 1:1.":
+      "Строгая проверка отклонит комплектации с неподтверждёнными исходными данными. Если прошла только часть, сможешь отдельно собрать прошедшие без приближённых. Даже проверенные модели адаптированы к физике SteelSpring, не 1:1.";
+    el.start.firstChild.nodeValue=compatible?"Конвертировать (совместимый) ":"Конвертировать (строгий) ";
+  }
+  $("compatOption").addEventListener("change",updateQualityPolicy);
+  $("strictOption").addEventListener("change",updateQualityPolicy);
+  updateQualityPolicy();
+  for(const field of [$("audioOption"),$("compatOption"),$("strictOption"),$("assetInputs"),$("engineTarget"),$("referenceMass"),catalogEls.panel]){
     field.addEventListener("change",clearCompatibilityRetry);
   }
   catalogEls.vehicle.addEventListener("change",chooseVehicle);
@@ -401,7 +442,11 @@
   });
   $("retryCompatible").addEventListener("click",()=>{
     const request=compatibleRetry;if(!request||request.file!==file||activeWorker)return;
-    $("compatOption").checked=true;start("convert",request);
+    $("compatOption").checked=true;updateQualityPolicy();start("convert",request);
+  });
+  $("retryExact").addEventListener("click",()=>{
+    const request=compatibleRetry;if(!request||request.file!==file||activeWorker)return;
+    $("strictOption").checked=true;updateQualityPolicy();start("convert",request,"strict");
   });
   el.start.addEventListener("click", ()=>start("convert"));
   if(el.scan)el.scan.addEventListener("click",()=>start("scan"));

@@ -120,3 +120,14 @@ footer strong{color:var(--green)}
 #qualityRecovery .button { width:100%; min-height:44px; margin:.5rem 0; white-space:normal; }
 #qualityEvidence details { margin:.5rem 0; overflow-wrap:anywhere; }
 #qualityEvidence ul { padding-left:1.2rem; }
+
+/* Explicit conversion mode and partial-package decision */
+.quality-policy{min-width:0;margin:0 0 14px;padding:12px;border:1px solid #536a7b;border-radius:12px;background:#1a2934}
+.quality-policy legend{font-size:13px;font-weight:720;color:var(--fg);padding:0 5px}
+.quality-choice{display:flex;align-items:flex-start;gap:10px;padding:10px;margin:6px 0;min-height:48px;border:1px solid var(--line);border-radius:9px;cursor:pointer;background:var(--sub);font-size:13px;overflow-wrap:anywhere}
+.quality-choice:has(input:checked){border-color:var(--green);background:#19362f}.quality-choice input{width:20px;height:20px;margin:2px 0 0;flex-shrink:0;accent-color:var(--green)}
+.quality-choice b,.quality-choice small{display:block}.quality-choice small{font-size:12px;color:var(--mute);line-height:1.45;margin-top:3px}
+#qualityPolicyWarning,.export-notice{margin:10px 0 0;color:#f5c995;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.export-notice{margin:0 0 12px;padding:12px;border:1px solid #8e6d44;border-radius:10px;background:#362f2a}
+.rejected-list{margin:0 0 13px;border-color:#795c46}.rejected-list summary{color:#f5c995}.rejected-list ul{padding-left:17px;margin:9px 0 0;max-height:14rem;overflow:auto;overscroll-behavior:contain}.rejected-list li{font-size:12px;margin:0 0 8px;overflow-wrap:anywhere}.rejected-list li b,.rejected-list li span{display:block}.rejected-list li span{color:var(--mute)}
+.error .rejected-list{margin:12px 0}.error .rejected-list li span{color:#f4d0c7}

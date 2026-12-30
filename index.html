@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#111721">
   <title>SteelSpring · Конвертер автомобилей</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=6.0.1">
-  <script defer src="ui.js?v=6.0.1"></script>
+  <link rel="stylesheet" href="styles.css?v=6.0.2">
+  <script defer src="ui.js?v=6.0.2"></script>
 </head>
 <body>
   <div class="wrap">
@@ -25,7 +25,7 @@
         <p class="eyebrow"><span>BEAMNG.DRIVE</span><span aria-hidden="true">→</span><span>STEELSPRING</span></p>
         <h1>Твой автомобиль.<br><span>В мобильной игре.</span></h1>
         <p class="lede">Выбери ZIP-архив мода. Конвертер обработает найденные комплектации и соберёт один пакет SSPF для гаража (SSPK, если комплектация только одна).</p>
-          <p class="muted beta-note"><strong>AutoPort 6.0.1 · строгая проверка.</strong> переносится поддерживаемая часть исходной модели. Некоторые комплектации, внешние зависимости и 6×6 могут быть недоступны; отчёт покажет причину. Большие ZIP на телефоне могут конвертироваться долго.</p>
+          <p class="muted beta-note"><strong>AutoPort 6.0.2 · совместимость по умолчанию.</strong> Используются доступные данные исходного мода; неполные данные могут быть приближёнными. Непереносимые комплектации и причины будут перечислены. Большие ZIP на телефоне могут конвертироваться долго.</p>
       </section>
 
       <div class="grid">
@@ -48,7 +48,7 @@
               <div id="configOptions" class="config-options"></div>
             </fieldset>
           </section>
-          <div class="info"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M10 9v5M10 5.7v.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>В строгом режиме пакет не создаётся, если хотя бы в одной выбранной комплектации не хватает исходных данных. Можно выбрать только нужные комплектации.</span></div>
+          <div class="info"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M10 9v5M10 5.7v.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>Совместимый режим собирает только поддерживаемые комплектации. Для полного исходного набора деталей выбери строгую проверку и при необходимости добавь архивы ресурсов.</span></div>
           <details class="asset-extra"><summary>Подключить ZIP общих и штатных ресурсов <small>(необязательно)</small></summary><p class="muted">Если мод ссылается на штатные детали или текстуры, добавь свои архивы с путями <code>vehicles/common/</code>, <code>vehicles/&lt;модель&gt;/</code> или <code>art/</code>. Не более 4 архивов, общий размер вместе с модом до 1 ГиБ. Ничего не скачивается из BeamNG.</p><input type="file" id="assetInputs" accept=".zip,application/zip" multiple aria-label="Локальные ZIP общих ресурсов"></details>
           <label class="engine-target" for="engineTarget"><span>Версия SteelSpring</span>
             <select id="engineTarget"><option value="0.4.1" selected>0.4.1 / 0.4.2 · точная оптика LAMP v2</option><option value="0.4.0">0.4.0 · LAMP v1 (без UV-свечения)</option></select>
@@ -57,10 +57,14 @@
             <label for="referenceMass">Известная масса первой выбранной комплектации, кг</label>
             <input id="referenceMass" type="number" min="520" max="8500" step="0.1" inputmode="decimal" placeholder="Авто: по узлам JBeam">
             <small>Оставь пустым для исходной оценки. Если масса измерена, введи её: остальные комплектации сохранят разницу масс по JBeam. Не исправляет отсутствующие детали. Оценка, источник и поправка попадут в JSON.</small></details>
-          <label class="audio-option"><input id="compatOption" type="checkbox"><span>Разрешить приблизительный перенос <small>(потери и пропуски будут отмечены; по умолчанию выключено)</small></span></label>
+          <fieldset class="quality-policy"><legend>Режим конвертации</legend>
+            <label class="quality-choice"><input id="compatOption" type="radio" name="qualityPolicy" value="compatibility" checked><span><b>Совместимый (рекомендуемый)</b><small>Соберёт пригодные комплектации, даже если некоторые данные исходника отсутствуют.</small></span></label>
+            <label class="quality-choice"><input id="strictOption" type="radio" name="qualityPolicy" value="strict"><span><b>Строгий (проверка исходника)</b><small>Без приближённых комплектаций. При неполном исходнике потребуется подтвердить другую обработку.</small></span></label>
+            <p id="qualityPolicyWarning" role="note">Важно: совместимый режим допускает приближённые массу, физику, материалы и другие отсутствующие исходные данные. Неподдерживаемые машины и комплектации не попадут в пакет; все причины будут указаны. Это не перенос 1:1.</p>
+          </fieldset>
           <label class="audio-option"><input id="audioOption" type="checkbox" checked><span>Перенести доступные WAV-звуки двигателя <small>(дольше и больше размер пакета)</small></span></label>
           <div class="actions">
-            <button id="startButton" class="button primary" disabled>Конвертировать <span aria-hidden="true">→</span></button>
+            <button id="startButton" class="button primary" disabled>Конвертировать (совместимый) <span aria-hidden="true">→</span></button>
             <button id="scanButton" class="button outline" disabled>Выбрать комплектации</button>
             <button id="cancelButton" class="button outline" hidden>Отменить</button>
           </div>
@@ -73,12 +77,18 @@
           </section>
 
           <div id="errorBox" class="error" role="alert" hidden><b id="errorTitle"></b><p id="errorText"></p>
-          <div id="qualityRecovery" hidden><p><strong>Можно сохранить совместимую версию.</strong> Отсутствующие исходные детали и параметры останутся в отчёте; точное соответствие оригиналу не гарантируется.</p><button id="retryCompatible" class="button primary" type="button">Экспортировать совместимую версию</button><div id="qualityEvidence"></div></div><details id="errorReport" hidden><summary>Отчёт о проблемах переноса</summary><pre id="errorReportText"></pre><a id="errorReportDownload" class="button outline" download="conversion-error-report.json">Скачать отчёт JSON</a></details></div>
+          <details id="errorFailures" class="rejected-list" hidden open><summary>Неперенесённые комплектации</summary><ul></ul></details>
+          <div id="qualityRecovery" hidden>
+            <p id="compatRecoveryText"><strong>Можно повторить в совместимом режиме.</strong> Отсутствующие исходные детали и параметры останутся в отчёте; точное соответствие оригиналу не гарантируется.</p><button id="retryCompatible" class="button primary" type="button">Повторить в совместимом режиме</button>
+            <p id="exactRecoveryText" hidden><strong>Можно отдельно собрать прошедшие строгую проверку.</strong> Другие комплектации останутся в отчёте как отклонённые.</p><button id="retryExact" class="button outline" type="button" hidden>Собрать прошедшие строгую проверку</button>
+            <div id="qualityEvidence"></div></div><details id="errorReport" hidden><summary>Отчёт о проблемах переноса</summary><pre id="errorReportText"></pre><a id="errorReportDownload" class="button outline" download="conversion-error-report.json">Скачать отчёт JSON</a></details></div>
 
           <section id="resultPanel" class="result panel" aria-label="Результат конвертации" hidden>
             <div class="section-head"><div class="step"><span>03</span> РЕЗУЛЬТАТ</div><span class="tag success">ГОТОВО</span></div>
             <h2 id="resultTitle"></h2>
             <p id="resultMeta" class="muted"></p>
+            <p id="exportNotice" class="export-notice" role="status" hidden></p>
+            <details id="exportFailures" class="rejected-list" hidden open><summary>Не вошли в пакет</summary><ul></ul></details>
             <a id="download" class="button primary download" download>Скачать SSPF <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
             <div id="reportOverview" class="report"></div>
             <a id="reportDownload" class="button outline report-download" download>Скачать отчёт JSON</a>
