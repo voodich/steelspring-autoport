@@ -478,6 +478,67 @@ def make_wheels(meshes,wheel_groups,notes,source_hubs=None):
     notes.add('One source wheel mesh reused with mirroring/physical per-axle dimensions; staggered wheel visual variants not individually preserved')
     return raw,result,{'source_side':selected,'source_meshes':sorted(kept_names),'vertices':len(v),'triangles':len(i)//3,'source_width':width,'source_radius':radius,'assembled_center_available':assembled,'procedural_tire':procedural,'original_rim_radius':rim_radius}
 
+def bind_authored_door_glass(selected,rig,visible_meshes,notes):
+    """Use only an exact literal flexbody group shared with ONE verified door.
+    Called after mechanical rig construction; no nodes/beams/masses change.
+    Existing SCAR v1 stores the corrected four-node visual weights normally.
+    """
+    from autoport_profile import table
+    from autoport_rig import panel_kind
+    import collections
+    visible=set(visible_meshes);rows=collections.defaultdict(list)
+    mesh_groups=rig.get('mesh_groups',{});part_groups=rig.get('part_groups',{});nodes=rig.get('nodes',[])
+    for part,obj in selected.items():
+        for row in table(obj.get('flexbodies')):
+            name=row.get('mesh')
+            if isinstance(name,str):rows[name].append(row)
+    def literal_group(row):
+        group=row.get('[group]:',row.get('[group]'))
+        if isinstance(group,list) and group and all(isinstance(s,str) and s and not s.startswith('$') for s in group):
+            return frozenset(group)
+        return None
+    # Confirm actual mechanical part connectivity, not just a label.
+    parent=list(range(len(nodes)))
+    def find(i):
+        while i!=parent[i]:parent[i]=parent[parent[i]];i=parent[i]
+        return i
+    for beam in rig.get('beams',[]):
+        a,b=int(beam['a']),int(beam['b'])
+        if nodes[a].get('zone')==4 and nodes[b].get('zone')==4:parent[find(a)]=find(b)
+    components=collections.defaultdict(set)
+    for i,node in enumerate(nodes):
+        if node.get('zone')==4:components[find(i)].add(i)
+    def mechanical_group(key):
+        ids=part_groups.get(key,[])
+        if len(ids)<3 or len(set(ids))!=len(ids) or not all(isinstance(x,int) and 0<=x<len(nodes) and nodes[x].get('zone')==4 for x in ids):return False
+        return set(ids)==components.get(find(ids[0]),set())
+    door_by_group=collections.defaultdict(set)
+    for name in sorted(visible):
+        key=mesh_groups.get(name)
+        if panel_kind(name)!='door' or not mechanical_group(key):continue
+        groups={literal_group(row) for row in rows.get(name,[])}
+        if len(groups)==1 and None not in groups:door_by_group[next(iter(groups))].add(key)
+    verified=[];unresolved=[]
+    excludes=('windscreen','windshield','roof','sunroof','backlight','backglass','mirror','switch','knob','button','regulator','channel','gasket','trim','motor','seal','frame','rubber','liner','handle','hinge','latch','vent','lightglass')
+    for name in sorted(visible):
+        rs=rows.get(name,[]);label=name.casefold()
+        groups={literal_group(row) for row in rs};authored_labels=[x.casefold() for g in groups if g is not None for x in g]
+        glass=any(word in label for word in ('glass','window','glazing')) or any('glass' in str(row.get('deformMaterialBase','')).casefold() for row in rs)
+        door='door' in label or any('door' in a for a in authored_labels)
+        if not (glass and door) or any(x in label for x in excludes):continue
+        possible=door_by_group.get(next(iter(groups)),set()) if len(groups)==1 and None not in groups else set()
+        if len(possible)!=1:
+            # Never use nearest body/paint as evidence. Existing ordinary
+            # binding is retained for compatibility; strict exporter rejects.
+            unresolved.append({'mesh':name,'reason':'No unique literal flexbody group matching a mechanical door','candidate_groups':sorted(possible)})
+            continue
+        key=next(iter(possible));mesh_groups[name]=key
+        verified.append({'mesh':name,'door_mechanical_group':key,'authored_groups':sorted(next(iter(groups))),'node_ids':list(part_groups[key])})
+    if verified:notes.add(f'{len(verified)} door glass meshes bound only to source-proven matching door nodes')
+    if unresolved:notes.add(f'{len(unresolved)} door glass meshes lack unique authored local door binding')
+    report=rig.setdefault('autoport_report',{});report['door_glass_bindings']=verified;report['door_glass_unresolved']=unresolved
+    return verified,unresolved
+
 def skin(meshes,rig):
     pnodes=np.asarray([n['pos'] for n in rig['nodes']],dtype='f4');zones=np.asarray([n['zone'] for n in rig['nodes']])
     anchor={int(w['anchor']) for w in rig['wheels']}
@@ -751,6 +812,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 top=max(body,key=lambda m:float(m.P[:,1].max()));bottom=min(body,key=lambda m:float(m.P[:,1].min()))
                 raise AutoPortError(str(exc)+f': actual body {sz[0]:.3f} x {sz[1]:.3f} x {sz[2]:.3f} m; top {top.name} y={float(top.P[:,1].max()):.3f}, bottom {bottom.name} y={float(bottom.P[:,1].min()):.3f}') from exc
             raise
+        bind_authored_door_glass(selected,rig,(m.name for m in body),notes)
         notes.update(str(w) for w in warnings)
         require(4<=len(rig['nodes'])<=512 and len(rig['beams'])<=16384 and 2<=len(rig['wheels'])<=12,'Mobile rig capacity exceeded')
         raw_body=body;rawtri=sum(len(m.I) for m in raw_body)

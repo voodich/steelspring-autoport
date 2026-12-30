@@ -7,6 +7,7 @@ def issues(r,chunks):
     for key,title in [('missing_parts','В ZIP нет выбранной детали JBeam'),('missing_flex_meshes','В ZIP нет выбранного меша кузова'),('jbeam_errors','Не прочитан исходный JBeam')]:
         if sel.get(key):add(key,title,sel[key][:12])
     rig=(r.get('rig') or {}).get('source_fit_metadata') or {}
+    if rig.get('door_glass_unresolved'):add('door_glass','Не подтверждена исходная привязка стекла к двери',rig['door_glass_unresolved'][:12])
     if not rig.get('source_nodes') or not rig.get('source_beams'):add('physics_source','Нет исходной сети узлов и балок')
     if not str(rig.get('mass_provenance','')).startswith('sum of literal'):add('mass','Масса кузова не подтверждена исходными узлами',rig.get('mass_provenance'))
     wheels={'FL','FR','RL','RR'}
