@@ -40,13 +40,25 @@ def bounded_dds(z,info):
     A valid fixed-size 2D block-compressed mip chain, not arbitrary archive data.
     It is still streamed and pixel/file caps remain enforced.
     """
-    if not info.filename.casefold().endswith('.dds') or info.file_size>64*1024*1024:return False
+    if not info.filename.casefold().endswith('.dds') or info.file_size>64*1024*1024+128:return False
     try:
         with z.open(info) as f:h=f.read(148)
         if len(h)<128 or h[:4]!=b'DDS ' or struct.unpack_from('<I',h,4)[0]!=124:return False
         height,width=struct.unpack_from('<2I',h,12);mips=max(1,struct.unpack_from('<I',h,28)[0]);fourcc=h[84:88]
         if not (1<=width<=8192 and 1<=height<=8192 and width*height<=16*1024*1024 and mips<=1+int(math.log2(max(width,height)))):return False
         if struct.unpack_from('<I',h,112)[0]&0x0020fe00:return False # no cube/volume
+        # Fixed-layout legacy BGRA8 single-surface images. Keep a 64 MiB pixel
+        # budget, verify masks/flags/pitch and exact data extent, no decompression here.
+        if fourcc==b'\x00'*4:
+            flags, = struct.unpack_from('<I',h,8)
+            pitch,depth,mipcount=struct.unpack_from('<3I',h,20)
+            pix=struct.unpack_from('<8I',h,76); caps=struct.unpack_from('<5I',h,108)
+            return (flags in (0x100f,0x2100f) and (not (flags & 0x20000) or mipcount==1) and
+                    depth in (0,1) and mipcount in (0,1) and caps==(0x1000,0,0,0,0) and
+                    pix==(32,0x41,0,32,0x00ff0000,0x0000ff00,0x000000ff,0xff000000) and
+                    pitch==width*4 and info.file_size==128+pitch*height)
+        # Do not raise the legacy limit for BC/DX10 formats.
+        if info.file_size>64*1024*1024:return False
         header=128
         if fourcc==b'DX10':
             if len(h)<148:return False
@@ -96,7 +108,7 @@ def safe_extract_zip(source,dst):
                     types[key]=tp
                 key=tuple(unicodedata.normalize('NFC',x).casefold() for x in bits)
                 require(key not in seen,'Archive duplicate entry');seen.add(key)
-                if not isdir and pathlib.PurePosixPath(bits[-1]).suffix.lower() in DATA_EXT:
+                if not isdir and (pathlib.PurePosixPath(bits[-1]).suffix.lower() in DATA_EXT or bits[-1].casefold()=='materials.cs'):
                     entries.append((info,bits))
             indexed=[]
             for info,bits in entries:
@@ -121,7 +133,7 @@ def checked_tree(directory):
             count+=1;size=data_size(p);total+=size
             require(count<=MAX_FILES and size<=MAX_FILE and total<=MAX_TOTAL,'Folder input size or count limit')
             require(p.resolve().is_relative_to(base),'Folder reference leaves root')
-            if p.suffix.lower() in DATA_EXT:files.append(p)
+            if p.suffix.lower() in DATA_EXT or p.name.casefold()=='materials.cs':files.append(p)
         require(count<=MAX_FILES,'Folder entry count limit')
     return sorted(files,key=lambda p:p.as_posix().casefold()),{'entries':count,'data_files':len(files),'expanded_size':total}
 @contextlib.contextmanager
@@ -196,7 +208,11 @@ def load_relaxed(path,notes=None):
             raise AutoPortError('Unclosed array')
         require(x not in (':',',','}',']'),'Unexpected JSON punctuation')
         return atom(x)
-    data=read();require(i==len(tokens),'Trailing relaxed JBeam/JSON tokens')
+    data=read()
+    if i+1==len(tokens) and tokens[i]=='}' and p.suffix.lower()=='.jbeam' and isinstance(data,dict):
+        if notes is not None:notes.add(f'{p.name}: ignored single redundant final brace after complete JBeam document; no fields discarded')
+        i+=1
+    require(i==len(tokens),'Trailing relaxed JBeam/JSON tokens')
     if repairs and notes is not None:notes.add(f'{p.name}: recovered {repairs} stray numeric separator(s) only in ignored UI trigger metadata; source physics/mounts unchanged')
     return data
 def vehicle_candidates(root,files):
@@ -492,6 +508,56 @@ def make_wheels(meshes,wheel_groups,notes,source_hubs=None):
     notes.add('One source wheel mesh reused with mirroring/physical per-axle dimensions; staggered wheel visual variants not individually preserved')
     wheel_evidence={side:{'source_meshes':sorted({m.name for m in data[0]}),'source_radius':float(data[3]),'source_width':float(data[2]),'procedural_tire':bool(data[5])} for side,data in units.items()}
     return raw,result,{'source_side':selected,'source_meshes':sorted(kept_names),'vertices':len(v),'triangles':len(i)//3,'source_width':width,'source_radius':radius,'assembled_center_available':assembled,'procedural_tire':procedural,'original_rim_radius':rim_radius,'source_wheel_candidates':wheel_evidence,'runtime_visual_layout':'single WHEL mesh mirrored and resized per physical wheel; distinct axle rim silhouettes not preserved'}
+
+def door_rest_props(selected,raw):
+    # This is a conservative static conversion, not the mod's electric animation.
+    # No script is executed and the exporter pose is never rotated/snapped to fit.
+    from autoport_profile import table
+    import re
+    result={}
+    for part,obj in selected.items():
+        slot=obj.get('slotType','')
+        if not isinstance(slot,str) or not re.search(r'door.*(?:glass|window)',slot,re.I):continue
+        parents=[k for k,v in selected.items() if any(q.get('type')==slot for q in table(v.get('slots')))]
+        if len(parents)!=1:continue
+        for row in table(obj.get('props')):
+            mesh=row.get('mesh','');refs=[row.get(x) for x in ('idRef:','idX:','idY:')]
+            if not isinstance(mesh,str) or not re.search(r'door.*(?:glass|window)',mesh,re.I) or not all(isinstance(n,str) and n in raw and raw[n]['part'] in (part,parents[0]) for n in refs):continue
+            if len(set(refs))!=3 or row.get('offset',0)!=0 or not isinstance(row.get('min'),(int,float)) or not isinstance(row.get('max'),(int,float)) or not row['min']<=0<=row['max']:continue
+            if not isinstance(row.get('deformGroup'),str) or not re.search(r'(?:glass|window)',row['deformGroup'],re.I):continue
+            if any(row.get(k) for k in ('baseTranslation','baseTranslationGlobal','baseRotationGlobal','baseRotationLocal','translationGlobal','translationUseMeters','nodeOffset')):continue
+            if mesh not in result:result[mesh]=(part,parents[0],refs)
+            else:result[mesh]=None
+    return {k:v for k,v in result.items() if v}
+
+def bind_rest_props(probes,meta,raw,rig,selected,offset,notes):
+    from autoport_profile import table
+    from autoport_rig import panel_kind
+    out=[]
+    for name in sorted(meta):
+        part,parent,refs=meta[name]
+        ms=[m for m in probes if m.name==name and m.part==part];q=np.asarray([raw[n]['pos'] for n in refs])
+        if not ms:continue
+        P=np.vstack([m.P[np.unique(m.I)] for m in ms])
+        if len(P)>200000 or len(P)<6:continue
+        # The source DAE is already positioned in the authored closed aperture.
+        # Verify all 3 reference nodes on the same lateral plane, including
+        # 2 independently spaced directions, before accepting that exact pose.
+        basis=np.cross(q[1]-q[0],q[2]-q[0]); area=np.linalg.norm(basis)
+        d=np.linalg.norm(P[:,None,:]-q[None,:,:],axis=2).min(0)
+        if area<.035 or abs(basis[0])<.6*area or d.max()>.085 or np.min(np.abs(P[:,0]))<.20 or np.min(P[:,0])*np.max(P[:,0])<=0:continue
+        keys={rig['mesh_groups'].get(r.get('mesh')) for r in table(selected[parent].get('flexbodies')) if isinstance(r.get('mesh'),str) and panel_kind(r['mesh'])=='door'}
+        keys.discard(None)
+        if len(keys)!=1:continue
+        key=keys.pop();ids=rig.get('part_groups',{}).get(key,[])
+        if len(ids)<3 or not all(rig['nodes'][i]['zone']==4 for i in ids):continue
+        own=np.asarray([rig['nodes'][i]['pos'] for i in ids])
+        if own[:,0].mean()*P[:,0].mean()<=0:continue
+        for m in ms:m.P+=offset
+        out+=ms;rig['mesh_groups'][name]=key
+        rig['autoport_report'].setdefault('source_static_window_props',[]).append(dict(mesh=name,part=part,door=key,ref_nodes=refs,max_witness_residual_m=float(max(d)),node_ids=ids))
+        notes.add('Selected window prop in original closed DAE pose, bound only to its verified parent door (electric animation unavailable): '+name)
+    return out
 
 def bind_authored_door_glass(selected,rig,visible_meshes,notes):
     """Use only an exact literal flexbody group shared with ONE verified door.
@@ -794,6 +860,8 @@ def validate_lamp_metadata(car,q):
 def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None,projected=None,want_uv=False,shadow_out=None,glass_out=None,glass_palette=None,glass_overrides=None):
     from autoport_optics import refine_rear
     if want_uv:meshes=refine_rear(meshes,projected)
+    from autoport_geometry import closure_shell_clearance
+    meshes=[closure_shell_clearance(m)[0] for m in meshes]
     pnodes=np.asarray([n['pos'] for n in rig['nodes']],dtype='f4');zones=np.asarray([n['zone'] for n in rig['nodes']])
     anchor={int(w['anchor']) for w in rig['wheels']}
     base=np.array([i for i,z in enumerate(zones) if z!=4 and i not in anchor],dtype='i4')
@@ -1090,6 +1158,9 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 owners.pop(n,None);notes.add('Excluded inactive optional flexbody '+n+': all bound groups belong only to unselected source parts '+', '.join(g))
             wgroups={s:[n for n in names if n not in inactive] for s,names in wgroups.items()}
             require(owners,'All named flexbodies reference inactive source groups; no valid selected geometry')
+        rest_props=door_rest_props(selected,raw_hubs) if glass_zones else {}
+        rest_props={name:spec for name,spec in rest_props.items() if name not in owners}
+        owners.update({name:spec[0] for name,spec in rest_props.items()})
         wheel_names=set(n for q in wgroups.values() for n in q)
         source_hubs=literal_wheel_centers(selected,cfg,raw_hubs,source_vars)
         from autoport_flex_transform import flex_reference_points,flex_mounts,is_nonrotating_hub_mesh
@@ -1104,7 +1175,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 p=np.asarray([q['pos'] for q in raw_hubs.values()])
                 if len(p):near=p[np.linalg.norm(p-center,axis=1)<.45]
             if len(near)>=2:flex_refs[mesh]=near
-        materials=sorted([f for f in local if f.name.lower().endswith('.materials.json')],key=lambda f:(f.is_relative_to(vdir),f.as_posix().lower()))
+        materials=sorted([f for f in local if f.name.lower().endswith('.materials.json') or f.name.casefold() in ('materials.json','materials.cs')],key=lambda f:(f.is_relative_to(vdir),f.as_posix().lower()))
         pal=MaterialPalette(source_root,vdir,materials,cfg,info,load_relaxed)
         from autoport_optics import controls,prepare
         pal.lamp_aliases={} if any(n in owners for n in ('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')) else set(controls(selected))
@@ -1128,6 +1199,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             except (GeometryError,ValueError,KeyError,IndexError,TypeError,ET.XMLSyntaxError,OSError) as exc:
                 fail.append(f.name+': '+str(exc)[:180]);continue
             if ms:meshes.extend(ms);geometry_report.append(gr)
+        rest_meshes=[m for m in meshes if m.name in rest_props];meshes=[m for m in meshes if m.name not in rest_props]
         if not meshes:
             fallback=sorted([f for f in local if f.suffix.lower() in ('.obj','.glb')],key=lambda f:(f.stem.casefold()!=vdir.name.casefold(),-data_size(f),f.name))
             if fallback:
@@ -1226,6 +1298,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             rig["autoport_report"]["crush_profile"]=crush
             notes.add("Opt-in crush calibration: "+crush_profile+"; not a measured crash model")
         bind_authored_door_glass(selected,rig,(m.name for m in body),notes)
+        body+=bind_rest_props(rest_meshes,rest_props,raw_hubs,rig,selected,offset,notes)
         notes.update(str(w) for w in warnings)
         require(4<=len(rig['nodes'])<=512 and len(rig['beams'])<=16384 and 2<=len(rig['wheels'])<=12,'Mobile rig capacity exceeded')
         from autoport_viewer import valid_edits,remove_hidden
@@ -1266,7 +1339,8 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             retry_budget=max(5000,round(triangle_budget*.60))
             notes.add(f'Conservative LOD source retry at target {retry_budget}; mobile limits apply after skin welding')
             lod_quality=[]
-            body=simplify_meshes(raw_body,retry_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)
+            from autoport_geometry import compact_verified_backfaces
+            body=simplify_meshes(compact_verified_backfaces(raw_body,notes),retry_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)
             try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv,shadow_out,glass_out,pal,glass_overrides)
 
             except AutoPortError as second:

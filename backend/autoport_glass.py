@@ -3,9 +3,17 @@ Opt-in for SteelSpring 0.4.4. Never mutates the physical rig or original CARB/sk
 """
 import collections, hashlib, re, struct
 import numpy as np
+# The stored threshold is IEEE binary32; use the same exact legal endpoints as the C++ loader (.01f, .45f).
+WIRE_MIN_THRESHOLD, WIRE_MAX_THRESHOLD = struct.unpack('<2f', struct.pack('<2f', .01, .45))
 KINDS=('general','windshield','door','quarter','roof','rear')
 EXCLUDE=('headlight','taillight','headlamp','taillamp','brakelight','foglamp','foglight','lightglass','glasslight','reflector','3rdbrake','thirdbrake','indicator','lamp','signal','flare','mirror','dash','gauge','instrument','broken','damage','_dmg','wiper','stickynote','decal','gasket','trim','seal','button','handle','regulator','channel','visor')
 def simple(s):return re.sub(r'[^a-z0-9]+','',str(s).lower())
+def tint_token(raw):
+    # Split separators and CamelCase before matching. "flatintake" is not "tint".
+    raw = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(raw))
+    raw = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", raw)
+    return bool(re.search(r"(?:^|[^a-z0-9])tint(?:ed)?(?:$|[^a-z0-9]|[0-9])",raw,re.I))
+
 def edit(m,overrides):
     return overrides.get((m.name,m.part,m.material),overrides.get('|'.join((m.name,m.part,m.material)),overrides.get(m.name+'|'+m.material,overrides.get(m.name))))
 def position_kind(m,bounds):
@@ -37,8 +45,10 @@ def kind_of(m,palette,overrides,bounds=None):
     # Light lenses/LED panels, reflectors and chassis accessories are not cabin panes.
     if any(v in n+' '+mn+' '+own for v in ('ledglass','ambilight','brakelight','glassredtail','bloom','bumper','chassis','lightcover','leuchte','fender','cracks','glassinvisible')):return None
     if 'light' in n and 'backlight' not in n:return None
+    if (m.name,m.part) in getattr(palette,'source_rear_optical_assemblies',set()) and override!='glass':return None
+    if 'sideskirt' in n and override!='glass':return None
     glass_name=any(s in n for s in ('glass','window','windscreen','windshield','backlight','panoramic','sunroof','moonroof','opera'))
-    glass_mat=any(s in mn for s in ('glass','window','windscreen','windshield','backlight','glazing','tint'))
+    glass_mat=any(s in mn for s in ('glass','window','windscreen','windshield','backlight','glazing')) or tint_token(m.material)
     # Never label frames, panels, motors, trim or a sticker that happens to be in a window mesh.
     if any(v in mn for v in ('metal','plastic','chrome','rubber','paint','cloth','leather','frame','bodycolor','blackout')) and override!='glass':return None
     if not glass_mat and override!='glass':
@@ -56,12 +66,28 @@ def kind_of(m,palette,overrides,bounds=None):
             # Unknown transparent material must have pane-like proportions in the cabin region.
             P=m.P;ext=np.linalg.eigvalsh(np.cov(P.T));bb=np.ptp(P,axis=0)
             if not np.all(np.isfinite(ext)) or ext[2]<.006 or ext[1]<.002 or ext[0]>.12*ext[1] or max(bb)<.22:return None
+    # A generic boot/hatch mesh can reuse a glass material for a badge or
+    # the tiny brake-strip cover. With no source window group, a sliver is
+    # not proof of rear glazing. Never drop its visible geometry.
+    if not glass_name and glass_mat and override!='glass' and any(x in labels for x in ('tailgate','trunk','hatch')):
+        points=m.P[np.unique(m.I)]
+        if len(points)<3:return None
+        e=np.linalg.eigvalsh(np.cov(points.T))
+        if not np.all(np.isfinite(e)) or e[1] < .00010:return None
+        span=np.ptp(points,axis=0)
+        if span[0]<.16 and span[1]<.12:return None
     if 'quarter' in labels or 'cargo' in labels or 'opera' in labels or 'rearside' in labels:return 3
     if any(x in labels for x in ('roof','panoram','moonroof','sunroof')):return 4
     if 'door' in labels:return 2
     if 'windscreen' in a or 'windshield' in a:return 1
     if any(x in labels for x in ('tailgate','trunk','hatch','backlight','backglass','rearwindow','rearglass','rearwind')):return 5
     if 'sideglass' in labels:return 3
+    # Some sources embed a real panoramic pane as a glass-only primitive in
+    # the main body mesh. Reuse the existing cabin/planarity/size/normal proof
+    # after all explicit semantic checks; never promote an interior accessory.
+    if glass_mat and not glass_name and not any(k in labels for k in ('interior','dash','seat','engine','accessory')) and position_kind(m,bounds)==4:
+        q=m.P[np.unique(m.I)];ext=np.ptp(q,axis=0);lo,hi=bounds
+        if (ext[0]>.25*(hi[0]-lo[0]) and ext[2]>.35 and ext[1]<.16*min(ext[0],ext[2]) and np.median(q[:,1])>lo[1]+.86*(hi[1]-lo[1]) and abs(np.median(q[:,0])-(hi[0]+lo[0])*.5)<.10*(hi[0]-lo[0]) and np.median(np.abs(m.N[:,1]))>.94):return 4
     return 0
 def groups(meshes,rig,I,valid,palette=None,overrides=None):
     overrides=overrides or {};F=np.asarray(I,dtype=np.int64);S=np.asarray(valid,bool);off=0;entry=[];P=np.array([n['pos'] for n in rig['nodes']]);Z=np.array([n['zone'] for n in rig['nodes']])
@@ -83,7 +109,7 @@ def groups(meshes,rig,I,valid,palette=None,overrides=None):
             for side in (-1,1) if side_axis else (0,):
                 mask=(cent[:,0]>=midx) if side>0 else (cent[:,0]<midx) if side<0 else np.ones(len(cent),bool)
                 if not np.any(mask):continue
-                if kind==0 and not ismanual and not any(s in simple(m.name)+simple(m.material) for s in ('glass','window','wind','glazing','tint')):
+                if kind==0 and not ismanual and not any(s in simple(m.name)+simple(m.material) for s in ('glass','window','wind','glazing')) and not (tint_token(m.name) or tint_token(m.material)):
                     mask &= cent[:,1]>yc
                 if not np.any(mask):continue
                 key=(kind,owner,mkey,side)
@@ -196,7 +222,7 @@ def validate(car,b):
     for _ in range(n):
         if o+20>len(b):raise ValueError('truncated GLAS pane')
         k,c,d,y,f=struct.unpack_from('<IIIfI',b,o);o+=20
-        if k>5 or not 3<=c<=min(N,128) or not 1<=d<=min(B,256) or not .01<=y<=.45 or not 1<=f<=t or o+4*(c+d+f)>len(b):raise ValueError('invalid GLAS counts')
+        if k>5 or not 3<=c<=min(N,128) or not 1<=d<=min(B,256) or not WIRE_MIN_THRESHOLD<=y<=WIRE_MAX_THRESHOLD or not 1<=f<=t or o+4*(c+d+f)>len(b):raise ValueError('invalid GLAS counts')
         total_sensors+=d
         if total_sensors>32768:raise ValueError("GLAS sensor budget exceeded")
         arrays=[]

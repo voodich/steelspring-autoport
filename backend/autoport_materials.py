@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import collections,math,pathlib,re,urllib.parse
 import numpy as np
-from web_archive import open_data,data_size
+from web_archive import open_data,data_size,read_text_data
 from PIL import Image,ImageFile
 Image.MAX_IMAGE_PIXELS=64*1024*1024
 ImageFile.LOAD_TRUNCATED_IMAGES=False
@@ -106,6 +106,34 @@ class _Candidate:
     mat:dict
     file:pathlib.Path
     aliases:tuple
+# Legacy Torque material declarations are data only. No script evaluation,
+# includes, inheritance, function calls, interpolation or arbitrary file access.
+def literal_torque_materials(file):
+    if file.name.casefold()!='materials.cs' or data_size(file)>2*1024*1024:return {}
+    t=read_text_data(file,'utf-8-sig',errors='replace')
+    t=re.sub(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',lambda m:m[0] if m[0][0]=='"' else ' ',t)
+    out={}
+    dec=r'\b(?:singleton|new)\s+Material\s*\(\s*([a-zA-Z_][\w.:\-]{0,127})\s*\)\s*\{([^{}]{0,65536})\}\s*;'
+    for k,s in re.findall(dec,t,re.I):
+        st=[{} for _ in range(4)];mat={'Stages':st}
+        for entry in s.split(';'):
+            m=re.fullmatch(r'\s*(\w+)(?:\[(\d)\])?\s*=\s*"([^"\\$\x00-\x1f]{1,512})"\s*',entry)
+            if not m:continue
+            key,idx,v=m.groups()
+            if key=='mapTo' and idx is None:mat[key]=v;continue
+            i=int(idx or 0)
+            if i>=4:continue
+            if key in ('emissive','glow'):
+                if v.casefold() in ('1','true','0','false'):st[i][key]=v.casefold() in ('1','true')
+            elif key in ('diffuseMap','baseColorMap','opacityMap','emissiveMap'):
+                st[i][key]=v
+            elif key in ('emissiveFactor','baseColorFactor','diffuseColor'):
+                try:ns=list(map(float,v.split()))
+                except ValueError:continue
+                if len(ns) in (3,4) and all(math.isfinite(n) for n in ns):st[i][key]=ns
+        if any(st):out[k]=mat
+    return out
+
 def _stages(mat):
     raw=mat.get('Stages')
     if not isinstance(raw,list):raw=[mat] if isinstance(mat,dict) else []
@@ -144,7 +172,7 @@ class MaterialPalette:
         for file in material_files:
             file=pathlib.Path(file).resolve()
             if not file.is_relative_to(self.root):continue
-            try:options=load_relaxed(file)
+            try:options=literal_torque_materials(file) if file.suffix.casefold()=='.cs' else load_relaxed(file)
             except Exception:continue
             if not isinstance(options,dict):continue
             for key,mat in options.items():
@@ -174,7 +202,7 @@ class MaterialPalette:
         # alphabetical file order. Do not select an unresolvable duplicate.
         present=sum(self._path(v,c.file.parent) is not None for v in refs)
         missing=len(refs)-present
-        return (int(missing==0),int(c.file.is_relative_to(self.vehicle)),present,-missing,
+        return (int(c.file.suffix.casefold()!='.cs'),int(missing==0),int(c.file.is_relative_to(self.vehicle)),present,-missing,
                 int(_alias(c.mat.get('mapTo'))==name),len(_stages(c.mat)),c.file.as_posix().casefold(),c.key.casefold())
     def _resolve(self,name):
         key=_alias(name)

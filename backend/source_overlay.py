@@ -48,7 +48,7 @@ def input_with_assets(source, dependencies, vehicle):
                     # executable. Never overlay the primary selected car data.
                     if lower[0]=='vehicles' and lower[1]==primary_vehicle.name.casefold():
                         if lower[1]!='common':continue
-                    allowed=suffix in ('.jbeam','.dae','.dts','.png','.jpg','.jpeg','.dds','.tga','.bmp','.webp','.wav','.ogg') or other.name.casefold().endswith('.materials.json')
+                    allowed=suffix in ('.jbeam','.dae','.dts','.png','.jpg','.jpeg','.dds','.tga','.bmp','.webp','.wav','.ogg') or other.name.casefold().endswith('.materials.json') or other.name.casefold() in ('materials.json','materials.cs')
                     if not allowed:continue
                     dest=root.joinpath(*register_case(base.joinpath(*sub).relative_to(root).parts))
                     q=wa.entry(other)

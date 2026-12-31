@@ -199,13 +199,24 @@ def make_slot(src):
     return dict(lo=lo2,scale=scale,mask=mask,near=depthmin,far=depthmax,src={(m.name,m.part,m.material) for m,_,_,_ in src},owners={m.part for m,_,_,_ in src},materials=sorted({m.material for m,_,_,_ in src}),modes=sorted({r for *_,r in src}))
 
 def prepare(meshes,selected,pal):
+    from autoport_profile import table
+    # Some models mount the tail-lamp strip in a fascia named only 'fascia'.
+    # Preserve the selected physical mesh + explicit tail-lamp break group.
+    covers=set()
+    for part,obj in selected.items():
+        if not isinstance(obj,dict):continue
+        for row in table(obj.get('flexbodies')):
+            group=row.get('deformGroup');mesh=row.get('mesh')
+            if isinstance(mesh,str) and isinstance(group,str) and family(group)==1:covers.add((mesh,part))
+    pal.source_rear_optical_assemblies=covers
     c=controls(selected);cached={};s=[[] for _ in range(4)]
     for m in meshes:
         key=m.material.casefold()
         if key not in c:continue
         axle,on,keys=c[key]
         steady=bool(set(keys)&_RUN)
-        if not optic(m,axle) and not (steady and axle==0 and forward_light_assembly(m)):continue
+        named_rear = axle==1 and (m.name,m.part) in covers and family(m.material)==1 and dedicated(m)
+        if not optic(m,axle) and not named_rear and not (steady and axle==0 and forward_light_assembly(m)):continue
         if on not in cached:cached[on]=data(pal,on)
         kind,maps=cached[on]
         if kind=='inert' or (steady and (kind=='missing' or not white_steady(pal,on,maps))):continue
@@ -218,6 +229,8 @@ def prepare(meshes,selected,pal):
             idx=np.flatnonzero(end & np.all(emit[:,:,0]*(1 if side else -1)>.035,1))
             if len(idx):s[axle*2+side].append((m,idx,maps,kind))
     out=[make_slot(a) if a else None for a in s]
+    for v in out[2:]:
+        if v is not None:v['source_rear_covers']=covers
     return [v if v is not None and np.max(v['mask'])>=8 else None for v in out]
 
 def slot_faces(m,slots,want_uv):
@@ -226,6 +239,7 @@ def slot_faces(m,slots,want_uv):
         if slot is None:continue
         direct=k in slot['src']
         companion=i<2 and forward_light_assembly(m) and surface(m)
+        companion=companion or (i>=2 and (m.name,m.part) in slot.get('source_rear_covers',()) and surface(m))
         if not direct and not optic(m,i//2) and not companion:continue
         if not direct and not surface(m):continue
         # Fuzzy names never create an emitter. Only real glass overlapping the

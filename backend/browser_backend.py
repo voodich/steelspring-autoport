@@ -139,7 +139,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
           'input':info,'warnings':['Physics is source-derived node/beam/slot reduction and numeric driveline; not a 1:1 BeamNG solver.',
           'Paint normals and topology retained; colors are baked from available local materials, not full source PBR. The game provides lighting/shadows.',
           'Unavailable base-game assets, nonliteral JBeam expressions, scripts/controllers, unsupported chassis layouts and missing audio are reported, never executed or fetched.'],
-          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.1.1','crush_profile':(options or {}).get('crush_profile','source'),'manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
+          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.1.2','crush_profile':(options or {}).get('crush_profile','source'),'manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
         fingerprints={};parts=[];calibration_delta=None;total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
         progress(callback,'scan',f"Найдено {len(available)} комплектаций; выбранных {len(selected)}",12,configCount=len(selected))
         # One converter at a time; per-variant output staged locally, not retained as Python objects.

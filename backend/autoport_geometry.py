@@ -95,7 +95,47 @@ def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False,lamp_uv_out=None,pr
         lamp_uv_out.append(U[I[keep]].astype('f4'))  # independent face-corner sidecar; no render/rig re-weld
     return rr
 
+def paired_export_sides(P,N,C,I,U=None):
+    """Prove this entire single-material source primitive is two coincident,
+    reverse-wound authored copies. Exact corner positions, UVs and colors.
+    No proximity search, cross-material joins or deletion of physical sheets.
+    Bounded temporary memory. Preserve authored first pass used by GL_LESS.
+    """
+    if N is None or len(I)<512 or len(I)%2:return False
+    half=len(I)//2
+    for lo in range(0,half,2048):
+        hi=min(half,lo+2048);front=I[lo:hi];back=I[half+lo:half+hi];p=P[front];color=C[front];normal=N[front];uv=U[front] if U is not None else None
+        ok=np.zeros(len(front),dtype=bool)
+        for order in ((0,2,1),(1,0,2),(2,1,0)):
+            ids=back[:,order];matches=np.all(p==P[ids],axis=(1,2))
+            if not matches.any():continue
+            matches &= np.all(color==C[ids],axis=(1,2)) & np.all(np.sum(normal*N[ids],axis=2)<-.999,axis=1)
+            if U is not None:matches &= np.all(uv==U[ids],axis=(1,2))
+            ok |= matches
+            if ok.all():break
+        if not ok.all():return False
+    return True
+
+def compact_verified_backfaces(meshes,notes):
+    out=[];removed=0;groups=0
+    for m in meshes:
+        if getattr(m,'exact_backside_duplicate',False) and paired_export_sides(m.P,m.N,m.C,m.I):
+            h=len(m.I)//2;rr=clean_mesh(m.P,m.N,m.C,m.I[:h]);m=Mesh(m.name,m.part,m.material,*rr,m.wheel);removed+=h;groups+=1
+        out.append(m)
+    if removed:notes.add(f'{removed} coincident reverse-wound exporter copies compacted across {groups} exactly matched source material blocks: identical corners/UV/color, original outward layer retained for double-sided SCAR')
+    return out
+
 from autoport_materials import MaterialPalette,safe_texture_ref
+def _bound_dae_scenes(scenes,visual,notes):
+    if visual is None:return scenes
+    ref=visual.get('url')
+    if ref=='#':
+        need(len(scenes)==1,'empty DAE visual-scene fragment is ambiguous')
+        notes.add('Single local COLLADA visual scene selected for an empty fragment (#)')
+        return scenes
+    need(isinstance(ref,str) and ref.startswith('#') and len(ref)>1,'external DAE references unsupported')
+    return [s for s in scenes if s.get('id')==ref[1:]]
+
 def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,explicit_mounts=None):
     # Stream and retain only source geometry selected by the original exact
     # node/geometry identifiers. Material libraries and scene transforms survive.
@@ -154,16 +194,32 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
         need(g is not None,'missing DAE geometry')
         mesh=g.find(ns+'mesh')
         if mesh is None:return
-        src={}
+        src={};invalid_uv=set();orphan_masks={}
+        streams=collections.defaultdict(set)
+        for i in mesh.findall('.//'+ns+'input'):
+            role=i.get('semantic'); ref=i.get('source') or ''
+            if role in ('POSITION','NORMAL','TEXCOORD') and i.get('set','0')=='0':
+                streams[ref].add(role)
         for s in mesh.findall(ns+'source'):
+            roles=streams.get('#'+str(s.get('id')))
+            if not roles:continue  # Unbound visual attributes/UV1 are not exported.
             fa=s.find(ns+'float_array')
             acc=s.find(ns+'technique_common/'+ns+'accessor')
             if fa is None or acc is None:continue
             stride=int(acc.get('stride','1'));offset=int(acc.get('offset','0'));count=int(acc.get('count','0'))
             need(1<=stride<=16 and 0<count<=RAW_VERTEX_LIMIT and offset>=0,'DAE source bounds')
             d=np.fromstring(fa.text or '',sep=' ',dtype='f4')
-            need(offset+count*stride<=len(d) and finite(d),'DAE source buffer invalid')
-            src[s.get('id')]=d[offset:offset+count*stride].reshape(-1,stride)
+            need(offset+count*stride<=len(d),'DAE source buffer invalid')
+            mat=d[offset:offset+count*stride].reshape(-1,stride)
+            if not finite(d):
+                if roles=={'TEXCOORD'}:invalid_uv.add(s.get('id'))
+                elif roles=={'POSITION'}:
+                    need(offset==0 and len(d)==count*stride,'DAE source buffer invalid')
+                    good=np.isfinite(mat).all(axis=1)&(np.abs(mat)<1e6).all(axis=1)
+                    need(np.any(good),'DAE source buffer invalid')
+                    orphan_masks[id(mat)]=good
+                else:need(roles=={'NORMAL'},'DAE source buffer invalid')
+            src[s.get('id')]=mat
         vv={}
         for v in mesh.findall(ns+'vertices'):
             vmap={e.get('semantic'):local(e.get('source')) for e in v.findall(ns+'input')}
@@ -172,7 +228,7 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             # Choose ONCE for all material blocks within this geometry, so
             # paint, trim and seam positions remain coherent.
             from autoport_flex_transform import choose_flex_matrix,mount_matrix
-            ps=[src[x][:,:3] for x in dict.fromkeys(v.get('POSITION') for v in vv.values()) if x in src]
+            ps=[(src[x][orphan_masks[id(src[x])],:3] if id(src[x]) in orphan_masks else src[x][:,:3]) for x in dict.fromkeys(v.get('POSITION') for v in vv.values()) if x in src]
             if ps:
                 before=M;M,fixed=choose_flex_matrix(ps[0] if len(ps)==1 else np.vstack(ps),M,flex_references[name],mount_matrix(basis,explicit_mounts.get(name),M))
                 if fixed:
@@ -188,13 +244,19 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             if not ins:continue
             stride=1+max(int(e.get('offset','0')) for e in ins)
             need(1<=stride<=16,'bad DAE stride')
-            attrs={}
+            attrs={};bad_uv=False
             for e in ins:
                 if e.get('set','0')!='0':continue
                 role=e.get('semantic');source=local(e.get('source'));ix=int(e.get('offset','0'))
                 if role=='VERTEX':
-                    attrs.update({sem:(src[s],ix) for sem,s in vv[source].items() if sem in ('POSITION','NORMAL','TEXCOORD')})
+                    for sem,s in vv[source].items():
+                        if sem=='TEXCOORD' and s in invalid_uv:bad_uv=True
+                        elif sem in ('POSITION','NORMAL','TEXCOORD'):attrs[sem]=(src[s],ix)
+                elif role=='TEXCOORD' and source in invalid_uv:bad_uv=True
                 elif role in ('POSITION','NORMAL','TEXCOORD'):attrs[role]=(src[source],ix)
+            if bad_uv:
+                need('TEXCOORD' in attrs and finite(attrs['TEXCOORD'][0]),'invalid DAE primary UV; no valid authored alternate')
+                notes.add('Invalid duplicate TEXCOORD set ignored in favor of valid authored coordinates: '+name)
             need('POSITION' in attrs,'missing DAE positions')
             PP,idp=attrs['POSITION']
             if kind=='triangles':
@@ -223,6 +285,7 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
                 for rr in arrs:
                     need(3<=len(rr)<=256,'polygon size cap')
                     need(rr[:,idp].min()>=0 and rr[:,idp].max()<len(PP),'polygon indices')
+                    if id(PP) in orphan_masks:need(orphan_masks[id(PP)][rr[:,idp]].all(),'DAE referenced invalid position')
                     from polygon_fix import source_polygon
                     try:ts,recovery=source_polygon(PP[rr[:,idp],:3])
                     except ValueError as exc:
@@ -237,11 +300,19 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             nn,idn=attrs.get('NORMAL',(None,None));uu,idu=attrs.get('TEXCOORD',(None,None))
             for arr,ix in ((PP,idp),(nn,idn),(uu,idu)):
                 if arr is not None:need(d[:,ix].min()>=0 and d[:,ix].max()<len(arr),'DAE attribute index bounds')
+            if id(PP) in orphan_masks:need(orphan_masks[id(PP)][d[:,idp]].all(),'DAE referenced invalid position')
             keys=np.column_stack((d[:,idp],d[:,idn] if nn is not None else np.zeros(len(d),'i4'),d[:,idu] if uu is not None else np.zeros(len(d),'i4')))
             unique,inv=np.unique(keys,axis=0,return_inverse=True);inv=inv.reshape(-1,3).astype('u4')
-            P,N=transform(PP[unique[:,0],:3],nn[unique[:,1],:3] if nn is not None else None,M)
+            NN=nn[unique[:,1],:3] if nn is not None else None
+            bad_normals=(~(np.isfinite(NN).all(axis=1)&(np.abs(NN)<1e6).all(axis=1))) if NN is not None else None
+            if bad_normals is not None and np.any(bad_normals):
+                NN=NN.copy();NN[bad_normals]=0.
+            P,N=transform(PP[unique[:,0],:3],NN,M)
             U=uu[unique[:,2],:2] if uu is not None else None
             if np.linalg.det(M[:3,:3])<0:inv=inv[:,[0,2,1]]
+            if bad_normals is not None and np.any(bad_normals):
+                N[bad_normals]=normals(P,inv)[bad_normals]
+                notes.add('Invalid authored normals rebuilt only at affected vertices: '+name)
             mat=matmap.get(tr.get('material'),tr.get('material') or name)
             mat,model=str(mat),name.lower()
             # Source alphaTest can mark real cutouts. Remove only triangles
@@ -273,11 +344,13 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
                 res=weld_source(P,N,C,inv,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv,preserve_normals=lamp_mesh(name) and not name.startswith('svg70_'))
             if res:
                 m=Mesh(name,part,mat,*res,wheel)
+                if (not wheel and lamp_uv is None and not lamp_mesh(name) and not any(k in (model+' '+mat.lower()) for k in ('glass','windshield','mirror','lens','drl','brake','light','lamp','led')) and paired_export_sides(P,N,C,inv,U)):
+                    m.exact_backside_duplicate=True
                 if lamp_uv:m.source_lamp_uv=lamp_uv[0];m.lamp_corner_uv=lamp_uv[1]
                 output.append(m);mesh_count+=1
     visual=root.find(ns+'scene/'+ns+'instance_visual_scene')
     scenes=root.findall('.//'+ns+'visual_scene')
-    if visual is not None:scenes=[q for q in scenes if q.get('id')==local(visual.get('url'))]
+    scenes=_bound_dae_scenes(scenes,visual,notes)
     visited=0
     def walk(node,parent,depth):
         nonlocal visited
@@ -362,4 +435,48 @@ def fallback_geometry(path,notes):
 def simplify_meshes(meshes,budget,script,notes,report=None):
     from autoport_lod import simplify
     return simplify(meshes,budget,script,notes,report)
+
+
+
+def closure_shell_clearance(mesh):
+    label=(mesh.name+' '+mesh.part).lower();mat=mesh.material.lower()
+    if mesh.wheel or not re.search(r'(?:^|[^a-z])(?:hood|bonnet|trunklid|decklid)(?:[^a-z]|$)',label) or any(t in (mat+' '+mesh.name.lower()) for t in ('glass','light','lamp','grille','chrome','hinge','badge','mirror','latch','logo','emblem','liner','insulat','duct','vent')):return mesh,0
+    P=np.asarray(mesh.P);N=np.asarray(mesh.N);I=np.asarray(mesh.I).reshape(-1,3)
+    if not (48<=len(I)<=28000) or len(P)>32000:return mesh,0
+    pts=P[I];face=np.cross(pts[:,1]-pts[:,0],pts[:,2]-pts[:,0]);lens=np.linalg.norm(face,axis=1);face=face/np.maximum(lens,1e-14)[:,None]
+    # Require consistent winding/normals, a genuinely horizontal body panel,
+    # and points actually covered by an almost coincident, opposite-facing outer triangle.
+    n=N[I].mean(axis=1);top=np.flatnonzero((face[:,1]>.40)&(n[:,1]>.40));bottom=np.flatnonzero((face[:,1]<-.40)&(n[:,1]<-.40))
+    if len(top)<12 or len(bottom)<12:return mesh,0
+    site=np.unique(I[bottom]);site=site[N[site,1]<-.35]
+    if not len(site):return mesh,0
+    # Never move a vertex used by the visible top surface, even on welded seams.
+    site=np.setdiff1d(site,np.unique(I[top]),assume_unique=True)
+    if not len(site):return mesh,0
+    lo=P[:,[0,2]].min(0);span=P[:,[0,2]].max(0)-lo
+    if np.min(span)<.15 or np.max(span)>4.5 or np.ptp(P[:,1])>np.max(span)*.55:return mesh,0
+    ncell=24
+    def cell(q):return np.clip(np.floor((q-lo)*ncell/span).astype(int),0,ncell-1)
+    t=pts[top];txz=t[:,:,[0,2]];mn=cell(txz.min(1));mx=cell(txz.max(1));bins=collections.defaultdict(list)
+    if np.sum((mx[:,0]-mn[:,0]+1)*(mx[:,1]-mn[:,1]+1))>150000:return mesh,0
+    for j,((x,y),(xx,yy)) in enumerate(zip(mn,mx)):
+        for a in range(x,xx+1):
+            for b in range(y,yy+1):bins[a*ncell+b].append(j)
+    q=P[site];cs=cell(q[:,[0,2]]);bucket=cs[:,0]*ncell+cs[:,1];moves=[]
+    for box in np.unique(bucket):
+        group=np.flatnonzero(bucket==box);tid=bins.get(box,[])
+        if not tid or len(tid)>768:continue
+        tri=t[tid];X=tri[:,0,0];Z=tri[:,0,2];ax,az=tri[:,1,0]-X,tri[:,1,2]-Z;bx,bz=tri[:,2,0]-X,tri[:,2,2]-Z
+        det=ax*bz-az*bx;safe=np.where(np.abs(det)>1.e-12,det,1.)
+        for part in np.array_split(group,max(1,(len(group)+63)//64)):
+            qa=q[part];dx=qa[:,0,None]-X;dz=qa[:,2,None]-Z;u=(dx*bz-dz*bx)/safe;v=(dz*ax-dx*az)/safe
+            ok=(u>=-2e-5)&(v>=-2e-5)&(u+v<=1.00002)&(np.abs(det)>1.e-12)
+            gap=tri[:,0,1]+u*(tri[:,1,1]-tri[:,0,1])+v*(tri[:,2,1]-tri[:,0,1])-qa[:,1,None]
+            ok&=(np.abs(gap)<.0025)
+            ok&=((N[site[part],None,:]*face[top[tid]][None,:,:]).sum(axis=2)<-.88)
+            sel=np.any(ok,axis=1);moves.extend(site[part][sel].tolist())
+    if len(moves)<12:return mesh,0
+    V=P.copy();V[moves,1]-=.001
+    from dataclasses import replace
+    return replace(mesh,P=V),len(moves)
 
