@@ -61,7 +61,7 @@ def paint_material(material):
     return any(k in material.lower() for k in ('paint','body_color','bodycolour'))
 
 
-def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False,lamp_uv_out=None):
+def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False,lamp_uv_out=None,preserve_normals=False):
     """Weld exporter splits by exact spatial position and retained UV seams.
     Only average source normals within a coherent smoothing cluster; hard
     creases/opposite faces stay split. Unlike spatial LOD clustering, vertex
@@ -69,6 +69,7 @@ def weld_source(P,N,C,I,U=None,*,textured=False,smooth=False,lamp_uv_out=None):
     P=np.asarray(P,dtype='f4');N=unit_norm(np.asarray(N,dtype='f4')) if N is not None else normals(P,I)
     C=np.asarray(C,dtype='f4');I=np.asarray(I,dtype='u4').reshape(-1,3)
     keys=[P.round(5)]
+    if preserve_normals:keys.append(N.round(4))  # optical hard edges are intentional
     if textured and U is not None:
         U=np.asarray(U,dtype='f4');need(len(U)==len(P) and finite(U),'invalid UV seam data')
         keys.append(U.round(5))
@@ -99,6 +100,7 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
     # Stream and retain only source geometry selected by the original exact
     # node/geometry identifiers. Material libraries and scene transforms survive.
     from dae_stream import selected_root
+    from autoport_optics import lamp_mesh
     root,_=selected_root(path,selected,seen);ns=('{'+root.nsmap.get(None)+'}') if root.nsmap.get(None) else ''
     need(root.tag.split('}')[-1]=='COLLADA','not COLLADA')
     palette.register_dae_materials(root,ns,path)
@@ -242,13 +244,6 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             if np.linalg.det(M[:3,:3])<0:inv=inv[:,[0,2,1]]
             mat=matmap.get(tr.get('material'),tr.get('material') or name)
             mat,model=str(mat),name.lower()
-            # SCAR has no alpha/transmission. Only omit an explicit transparent
-            # lamp cover when the corresponding underlying source mesh exists.
-            counterpart=re.sub(r'([_.-](?:glass|cover))(?=[_.-]|$)','',name,flags=re.I)
-            paired=counterpart!=name and counterpart in selected
-            if paired and palette.should_omit_surface(mat,name):
-                notes.add('Paired transparent lamp cover omitted for underlying source reflector; SCAR v1 has no alpha')
-                continue
             # Source alphaTest can mark real cutouts. Remove only triangles
             # whose vertices, midpoints and centroid all sample clear and
             # whose UV footprint is small enough not to alias a large mask.
@@ -275,7 +270,7 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             if paint_material(mat) and not wheel:
                 res=weld(P,N if N is not None else normals(P,inv),C,inv)
             else:
-                res=weld_source(P,N,C,inv,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv)
+                res=weld_source(P,N,C,inv,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv,preserve_normals=lamp_mesh(name) and not name.startswith('svg70_'))
             if res:
                 m=Mesh(name,part,mat,*res,wheel)
                 if lamp_uv:m.source_lamp_uv=lamp_uv[0];m.lamp_corner_uv=lamp_uv[1]

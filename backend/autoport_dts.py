@@ -186,6 +186,7 @@ def geometry_blocks(shape,selected=None,use_scene=True):
 
 def read_dts(path,selected,palette,seen,notes,body_wheels):
     from web_archive import open_data, data_size
+    from autoport_optics import lamp_mesh
     from autoport_geometry import (Mesh, finite, weld, weld_source, normals,
                                    paint_material, collapse_opaque_glass, RAW_TRI_LIMIT)
     need(data_size(path)<=MAX_BYTES,"shape byte cap")
@@ -215,9 +216,6 @@ def read_dts(path,selected,palette,seen,notes,body_wheels):
         U=u[unique].copy() if u is not None else None
         if U is not None:U[:,1]=1-U[:,1]
         need(finite(P) and finite(N),"selected geometry range")
-        paired=re.sub(r'([_.-](?:glass|cover))(?=[_.-]|$)','',name,flags=re.I)
-        if paired!=name and paired in selected and palette.should_omit_surface(mat,name):
-            notes.add('Paired transparent lamp cover omitted; SCAR v1 has no alpha');continue
         if U is not None:
             vis=palette.alpha_visibility(mat,U)
             if vis is not None and not np.all(vis):
@@ -234,7 +232,7 @@ def read_dts(path,selected,palette,seen,notes,body_wheels):
         smooth=paint_material(mat) or 'glass' in mat.lower() or wheel
         lamp_uv=[] if mat.casefold() in getattr(palette,'lamp_aliases',()) and not wheel else None
         if paint_material(mat) and not wheel:r=weld(P,N,C,I)
-        else:r=weld_source(P,N,C,I,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv)
+        else:r=weld_source(P,N,C,I,U,textured=textured,smooth=smooth,lamp_uv_out=lamp_uv,preserve_normals=lamp_mesh(name) and not name.startswith('svg70_'))
         if r:
             mesh=Mesh(name,chosen[name],mat,*r,wheel)
             if lamp_uv:mesh.source_lamp_uv=lamp_uv[0];mesh.lamp_corner_uv=lamp_uv[1]

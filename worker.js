@@ -19,12 +19,12 @@ async function init(){
  emit('init','Подготовка NumPy, COLLADA и текстур',3);
  await pyodide.loadPackage(['numpy','pillow','lxml']);
  // Load actual SteelSpring meshoptimizer topology algorithm and its original coverage checks.
- importScripts('./backend/vendor/meshoptimizer/meshopt_simplifier.js?v=6.1.0','./backend/autoport_normal_lod.js?v=6.1.0','./lod-browser.js?v=6.1.0');
+ importScripts('./backend/vendor/meshoptimizer/meshopt_simplifier.js?v=6.1.1','./backend/autoport_normal_lod.js?v=6.1.1','./lod-browser.js?v=6.1.1');
  if(!self.MeshoptSimplifier||!self.MeshoptSimplifier.supported)throw Error('WebAssembly meshoptimizer недоступен');
  await self.MeshoptSimplifier.ready;
  pyodide.FS.mkdir('/pipeline');
  await Promise.all(MODULES.map(async n=>{
-   const res=await fetch(new URL('./backend/'+n+'?v=6.1.0',self.location.href),{cache:'no-cache'});
+   const res=await fetch(new URL('./backend/'+n+'?v=6.1.1',self.location.href),{cache:'no-cache'});
    if(!res.ok)throw Error('Неполный комплект конвертера: '+n);
    pyodide.FS.writeFile('/pipeline/'+n,new Uint8Array(await res.arrayBuffer()));
  }));

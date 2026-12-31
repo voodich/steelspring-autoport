@@ -792,6 +792,8 @@ def validate_lamp_metadata(car,q):
     require(off==len(q) and bool(seen),'Empty or trailing LAMP metadata')
 
 def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None,projected=None,want_uv=False,shadow_out=None,glass_out=None,glass_palette=None,glass_overrides=None):
+    from autoport_optics import refine_rear
+    if want_uv:meshes=refine_rear(meshes,projected)
     pnodes=np.asarray([n['pos'] for n in rig['nodes']],dtype='f4');zones=np.asarray([n['zone'] for n in rig['nodes']])
     anchor={int(w['anchor']) for w in rig['wheels']}
     base=np.array([i for i,z in enumerate(zones) if z!=4 and i not in anchor],dtype='i4')
@@ -1106,6 +1108,9 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         pal=MaterialPalette(source_root,vdir,materials,cfg,info,load_relaxed)
         from autoport_optics import controls,prepare
         pal.lamp_aliases={} if any(n in owners for n in ('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')) else set(controls(selected))
+        from autoport_optics import off_aliases
+        pal.lamp_off_sources,physical_glow_materials=off_aliases(selected,pal.lamp_aliases)
+        pal.off_invisible={str(k).casefold() for item in selected.values() if isinstance(item,dict) and isinstance(item.get('glowMap'),dict) for k,row in item['glowMap'].items() if isinstance(row,dict) and str(row.get('off','')).casefold() in ('invis','invisible')}
         dae=sorted([f for f in local if f.suffix.lower() in ('.dae','.dts')],key=lambda f:(bool(supplemental_vehicle(source_root,f,vdir)),f.stem.casefold()!=vdir.name.casefold(),not f.is_relative_to(vdir),f.as_posix().casefold()))
         meshes=[];seen=set();geometry_report=[];fail=[]
         for f in dae:
@@ -1136,6 +1141,14 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         else:
             absent=[];notes.add('No named flexbody map: standalone geometry imported without stock part filtering')
         from autoport_visual_policy import filter_visual
+        # A physical emissive material is not a lens-flare sprite. Protect
+        # source-authored switchable faces even if their object ends in _glow.
+        for m in meshes:
+            m.authored_optic=m.material.casefold() in physical_glow_materials
+            if len(m.I)<=4:
+                mat,_=pal.matdef(m.material)
+                mode=str(mat.get('translucentBlendOp','')).lower()
+                m.additive_sprite=bool(mat.get('translucent') and mode in ('add','addalpha','additive'))
         meshes,visual_exclusions=filter_visual(meshes)
         if visual_exclusions:notes.add(f'Excluded {len(visual_exclusions)} proven visual-effect/technical/duplicate-LOD material blocks')
         require(meshes,'No retained visible geometry after visual policy')
@@ -1230,6 +1243,8 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             from autoport_collision import gen as collision_gen,cross_brace
             col_model,col_report=collision_gen(rig,selected,raw_hubs,body,offset,notes)
             if col_model:col_report['added_braces']=cross_brace(rig,raw_links)
+        from autoport_optics import bake_cover_backing
+        if lamp_uv and pal.lamp_aliases:bake_cover_backing(body,pal,notes)
         raw_body=body;rawtri=sum(len(m.I) for m in raw_body)
         lod_quality=[]
         body=simplify_meshes(raw_body,triangle_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)

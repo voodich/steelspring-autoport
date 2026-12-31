@@ -17,17 +17,38 @@ def compact(s):return ''.join(words(s))
 _PHYSICAL_FLARE=('fenderflare','wheelarchflare','wheel flare','wheelflare','archflare','bodyflare','quarterflare')
 _FX=('lensflare','lightflare','headlightflare','taillightflare','brakeflare','glowsprite','lightglow','headlightglow','taillightglow','brakeglow','lightcone','headlightcone','spotlightcone','volumetricbeam','volumelight','beamcone','glowplane','glowquad','glowbillboard','flareplane','flarequad','flarebillboard','lightbeam','headlightbeam','lightshaft','lightray','beamfx','glowfx','flarefx')
 _TECH=('collisionmesh','collisionbox','collisionshape','collisionproxy','collisionvolume','physicsmesh','triggerbox','triggervolume','triggerzone','colmesh','colbox','boundingbox','boundbox','collisionlod')
+def flare_quad(m):
+    # A name alone is not geometric evidence: physical optics commonly have
+    # glow/flare in their names. Only one planar, seam-welded rectangle with
+    # two distinct triangle halves is eligible; keep layered or curved lenses.
+    if not (2 <= len(m.I) <= 4):return False
+    pts,inv=np.unique(m.P[m.I.reshape(-1)].round(6),axis=0,return_inverse=True)
+    if len(pts)!=4:return False
+    tri=np.unique(np.sort(inv.reshape(-1,3),axis=1),axis=0)
+    if tri.shape!=(2,3) or any(len(set(row))!=3 for row in tri):return False
+    common=np.intersect1d(*tri);outer=np.setdiff1d(np.arange(4),common)
+    if len(common)!=2:return False
+    a,b=pts[common];c,d=pts[outer];u=c-a;v=d-a
+    extent=max(float(np.linalg.norm(b-a)),1e-6)
+    return bool(np.linalg.norm(a+b-c-d)<=extent*.005 and abs(np.dot(u,v))<=.015*np.linalg.norm(u)*np.linalg.norm(v) and np.linalg.norm(np.cross(u,v))>extent*extent*1e-5)
+
 def exclusion(m):
     # Materials may be named low/highbeam or glow and still be actual source
     # luminous polygons. Decisions about VFX geometry require mesh semantics.
     n=compact(m.name);t=words(m.name)
     if any(w in n for w in _TECH) or any(w in t for w in ('collider','trigger','collision','collisionbox','colmesh')):return 'technical geometry'
     if any(w in n for w in _PHYSICAL_FLARE):return None
-    if any(w in n for w in _FX):return 'fake light effect'
+    # Keep authored material geometry by default. Flare/glow billboards, not
+    # real lamp lenses, reflectors, 3-D cones or arbitrary 'beam' objects.
+    if not flare_quad(m) or getattr(m,'authored_optic',False):return None
+    if any(w in n for w in ('fender','reflector','housing','cover','glass')):return None
+    if not getattr(m,'additive_sprite',False) and not any(w in n for w in ('billboard','sprite','flarequad','glowquad','flareplane','glowplane')):return None
+    if any(w in n for w in ('glowsprite','flaresprite','lensflare','lightflare','glowplane','glowquad','flarequad','flareplane','glowbillboard','flarebillboard')):return 'planar flare/glow billboard'
+    if any(w in n for w in ('billboard','sprite')) and any(w in compact(m.material) for w in ('flare','glow')):return 'planar flare/glow billboard' 
     # Standalone effect noun at end of object name, with optional side/index.
     # Structural cross beams and steering-column meshes are not light beams.
     if any(w in n for w in ('lowbeam','highbeam','crossbeam','framebeam','supportbeam','roofbeam','chassisbeam','rollcagebeam','axlebeam','wheelarch')) or any(w in t for w in ('fender','bumper','structure','frame','body','chassis','roof','floor','support','engine','suspension','steering','axle','reinforcement','pillar','crossmember','rail')):return None
-    if re.search(r'(?:^|[_ .-])(?:flare|glow|beam|lightcone)(?:[_ .-](?:left|right|l|r|fl|fr|rl|rr|[0-9]+))*$',m.name.casefold()):return 'fake light effect'
+    if re.search(r'(?:^|[_ .-])(?:flare|glow)(?:[_ .-](?:left|right|l|r|fl|fr|rl|rr|[0-9]+))*$',m.name.casefold()):return 'planar flare/glow billboard'
     return None
 
 def filter_visual(meshes):

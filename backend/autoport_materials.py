@@ -358,7 +358,12 @@ class MaterialPalette:
         l=_alias(name)+' '+_alias(mesh)
         return any(k in l for k in ('glass','windscreen','windshield','backlight','window')) and not any(k in l for k in ('headlight','taillight','brakelight','foglight','lamp','led','instrument','broken','damage','mirror','signal'))
     def colors(self,name,U,mesh,fallback,count):
-        mat,stages,base=self._material(name,fallback)
+        from autoport_optics import lamp_mesh
+        assembly=lamp_mesh(mesh)
+        authored=getattr(self,'lamp_off_sources',{}).get(name.casefold()) if assembly else None
+        off=authored if authored and self._resolve(authored) else name
+        mat,stages,base=self._material(off,fallback)
+        if off!=name:self.material_sources[name]=dict(self.material_sources[off],glowMap_off=off)
         if U is not None:
             U=np.asarray(U,'f4')
             if U.ndim!=2 or len(U)!=count or U.shape[1]<2 or not np.isfinite(U).all():U=None
@@ -379,7 +384,7 @@ class MaterialPalette:
             layer,op,cov,ispaint=self._stage_color(s,mat,name,U,base,fallback,count)
             if ispaint:op=op*cov
             result=result*(1-op)+layer*op
-        if self._cabin_glass(name,mesh):
+        if not assembly and self._cabin_glass(name,mesh):
             # SCAR v1 has no transmission. Approximate tinted/clear cabin panes
             # with a dark interior proxy and a restrained source-color reflection.
             # Unlike the old uniform cap, UV color/opacity and selected tint survive.
@@ -388,10 +393,12 @@ class MaterialPalette:
             result=cabin+result*.018*(.4+.6*alpha)
             self.glass_used.add(name);self.approximations.add('Opaque cabin glass (no transmission): '+name)
         elif 'glass' in _alias(name) and any(x in (_alias(mesh)+' '+_alias(name)) for x in ('headlight','taillight','lamp','light')):
-            # Most clear lamp cover meshes are skipped by the topology adapter
-            # when the actual lamp assembly is underneath. Retained ones get a
-            # restrained neutral lens proxy, not a fully white opaque patch.
-            result=srgb_to_linear([.30,.35,.38])*.55+result*.45
+            # The physical cover always survives. SCAR 1 has no transmission:
+            # combine the authored transmission/colour with a dark neutral
+            # backing so an 8%-opaque clear lens doesn't export as white plastic.
+            a=np.clip(alpha,.06,.55)
+            backing=srgb_to_linear([.24,.27,.29])
+            result=(result*a+backing*(1-a)) if assembly else (srgb_to_linear([.30,.35,.38])*.55+result*.45)
             self.approximations.add('Opaque lamp glass fallback: '+name)
         c=linear_to_srgb(result)
         if not count:return c.astype('f4')
