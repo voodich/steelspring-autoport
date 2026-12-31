@@ -3,10 +3,28 @@ def issues(r,chunks):
     found=[]
     def add(code,title,detail=''):
         found.append(dict(code=code,message=title,detail=str(detail)[:900]))
+    collision=r.get('self_collision')
+    if collision is not None:
+        if not collision.get('enabled') or b'COLL' not in chunks:
+            add('collision_surface','Не подтверждены узлы навесных деталей или поверхность опоры',collision.get('reason',''))
+        if collision.get('missing_verified_roles'):
+            add('collision_coverage','Не подтверждены все заявленные зоны контакта',collision['missing_verified_roles'])
+        if collision.get('visual_fallback_owners') or any(not item.get('source_edge') for item in collision.get('added_braces',[])):
+            add('collision_fit','Часть контактной поверхности или диагоналей восстановлена приближённо',{'mesh_owners':collision.get('visual_fallback_owners',[])[:20],'added_diagonals':collision.get('added_braces',[])[:12]})
     sel=r.get('selection') or {}
+    # Report the actual exported axle even when a missing dependency has a plausible model name.
+    missing_drive=[x for x in sel.get('missing_parts',[]) if isinstance(x,str) and any(t in x.lower() for t in ('driveshaft','drive_shaft','propeller_shaft','propshaft','halfshaft','differential','transfercase','transfer_case','cardan'))]
+    if missing_drive:
+        d=((r.get('powertrain') or {}).get('driven_wheels') or [])
+        axles={frozenset(['FL','FR']):'только передняя ось',frozenset(['RL','RR']):'только задняя ось',frozenset(['FL','FR','RL','RR']):'обе оси'}
+        outcome=axles.get(frozenset(d),'колёса '+', '.join(d) if d else 'нет подтверждённых ведущих колёс')
+        add('drive_components','Не все выбранные детали привода есть в ZIP; в пакете: '+outcome, ', '.join(missing_drive[:16]))
     for key,title in [('missing_parts','В ZIP нет выбранной детали JBeam'),('missing_flex_meshes','В ZIP нет выбранного меша кузова'),('jbeam_errors','Не прочитан исходный JBeam')]:
         if sel.get(key):add(key,title,sel[key][:12])
     rig=(r.get('rig') or {}).get('source_fit_metadata') or {}
+    if rig.get("crush_profile"):add("crush_profile","Сминаемость кузова изменена вручную",rig["crush_profile"]["profile"])
+    if rig.get('manual_wheel_offsets_m'):add('wheel_adjustment','Ручная настройка колёс (не исходные размеры)',rig['manual_wheel_offsets_m'])
+    if r.get('viewer_edits_applied'):add('viewer_edits','Ручная разметка поверхностей',r['viewer_edits_applied'][:10])
     if rig.get('door_glass_unresolved'):add('door_glass','Не подтверждена исходная привязка стекла к двери',rig['door_glass_unresolved'][:12])
     if not rig.get('source_nodes') or not rig.get('source_beams'):add('physics_source','Нет исходной сети узлов и балок')
     if not str(rig.get('mass_provenance','')).startswith('sum of literal'):add('mass','Масса кузова не подтверждена исходными узлами',rig.get('mass_provenance'))

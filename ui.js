@@ -46,6 +46,7 @@
     el.start.disabled = !canStart();if(el.scan)el.scan.disabled=!file||!supported;
   }
   function releaseOutput() {
+    window.SSViewer.reset(false);
     if (outputURL) URL.revokeObjectURL(outputURL);
     if (reportURL) URL.revokeObjectURL(reportURL);
     outputURL = reportURL = null;
@@ -58,6 +59,7 @@
   async function selectFile(next) {
     if (activeWorker || !supported || !(next instanceof File)) return;
     const token = ++selectRequest;
+    window.SSViewer.reset(true);
     releaseOutput();
     resetCatalog();
     $("referenceMass").value=""; // A measured mass belongs only to its own vehicle.
@@ -265,7 +267,15 @@
     reportList("Чем перенос отличается от оригинала",[...new Set(good.flatMap(v=>normArray(v.target_adaptations)))],true);
     showRejected("exportFailures",bad);
     reportList("Что пришлось заменить",good.flatMap(v=>normArray(v.quality_issues).map(q=>(v.name||v.id)+": "+q.message+(q.detail?" · "+q.detail:""))),true);
-    const variantWarnings = good.flatMap(v => normArray(v?.warnings).map(w => `${v.name || v.id || "Комплектация"}: ${asText(w)}`));
+    const collisionRows=good.filter(v=>v.self_collision).map(v=>{
+    const c=v.self_collision; const name=v.name||v.id;
+    if(!c.enabled) return name+": физическая поверхность не подтверждена ("+(c.reason||"нет данных")+")";
+    const approximate=normArray(c.visual_fallback_owners).length,missing=normArray(c.missing_verified_roles);
+    return name+": "+c.exterior_nodes+" внешних узлов, "+c.triangles+" треугольников опоры, добавлено диагоналей: "+normArray(c.added_braces).length+
+      (approximate?"; восстановлено по 3D-модели деталей: "+approximate:"")+(missing.length?"; непроверенные зоны: "+missing.join(", "):"");
+  });
+  if(collisionRows.length) reportList("Контакты капота, дверей и багажника",collisionRows,true);
+  const variantWarnings = good.flatMap(v => normArray(v?.warnings).map(w => `${v.name || v.id || "Комплектация"}: ${asText(w)}`));
     reportList("Ограничения и предупреждения",[...warnings,...variantWarnings],true);
     if (report.partial && !bad.length) reportList("Неполный перенос",["Смотри полный отчёт: некоторые функции исходного мода не были перенесены."],true);
     const json = JSON.stringify(report,null,2);
@@ -303,7 +313,9 @@
     el.resultTitle.textContent = filename;
     el.meta.textContent = niceSize(data.blob.size) + " · " + (extension==="SSPF"?"Семейство автомобилей":"Одна комплектация");
     el.result.querySelector(".small").textContent = "В игре открой гараж → импорт и выбери полученный пакет ."+extension.toLowerCase()+".";
+    const req=currentRequest;
     showReport(data.report);
+    window.SSViewer.attach(data,req,()=>start("convert"));
     stopWorker();
     progress({stage:"done",message:"Готовый пакет собран непосредственно на этом устройстве.",pct:100});
     el.result.hidden = false;
@@ -362,7 +374,7 @@
     progress({stage:"init",message:"Запускаем обработчик в фоне. Первый запуск может занять время."});
     el.progress.scrollIntoView({block:"nearest",behavior:"instant"});
     try {
-      const worker = new Worker("./worker.js?v=6.0.3");
+      const worker = new Worker("./worker.js?v=6.1.0");
       activeWorker = worker;
       worker.onerror = event => {
         if (id !== generation) return;
@@ -387,6 +399,7 @@
       };
       const options={quality_policy:$('compatOption').checked?'compatibility':'strict',include_audio:$("audioOption").checked,engine_target:$("engineTarget").value};
       const ref=$("referenceMass");if(!retry&&mode==="convert"&&ref.value.trim()!==""){const m=Number(ref.value);if(!Number.isFinite(m)||m<520||m>8500)throw Error("Контрольная масса должна быть от 520 до 8500 кг.");options.reference_mass_kg=m;}
+      Object.assign(options,window.SSViewer.options());
       if(chosenVehicle)options.vehicle=chosenVehicle;
       if(chosenConfigs)options.configs=chosenConfigs.slice();
       let request;
@@ -468,6 +481,7 @@
   window.addEventListener("dragover", e=>{if(hasFiles(e)) e.preventDefault();});
   window.addEventListener("drop", e=>{if(hasFiles(e)) e.preventDefault();});
   window.addEventListener("pagehide",e=>{if(!e.persisted){stopWorker();releaseOutput();}});
+  window.SSViewer.init();
   if (!supported) {
     el.pick.disabled = true;
     error("Этот браузер не поддерживает локальный движок","Открой страницу в актуальном Chrome, Edge, Firefox или Safari с поддержкой WebAssembly и Web Worker.");

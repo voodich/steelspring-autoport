@@ -90,13 +90,11 @@ def flex_mounts(parts):
             pos=vector(opts.get('pos'),0);rot=vector(opts.get('rot'),0);scale=vector(opts.get('scale'),1)
             if pos is None or rot is None or scale is None:continue
             if max(abs(x) for x in pos)>30 or any(not .01<=abs(x)<=100 for x in scale):continue
-            # Single-axis degrees have an unambiguous rotation order. Do not
-            # assume the source's ordering for compound Euler expressions.
-            if sum(abs(x)>1e-6 for x in rot)>1:continue
+            # Official flexbody rot uses intrinsic +Z +X +Y (not the props convention).
             values[name].append((pos,rot,scale))
     return {k:v[0] for k,v in values.items() if all(x==v[0] for x in v)}, {k:next(iter(v)) for k,v in sides.items() if len(v)==1}
 
-def mount_matrix(basis,mount):
+def mount_matrix(basis,mount,scene=None):
     if not mount:return None
     pos,rot,scale=mount;x,y,z=(math.radians(v) for v in rot)
     sx,cx=math.sin(x),math.cos(x);sy,cy=math.sin(y),math.cos(y);sz,cz=math.sin(z),math.cos(z)
@@ -104,7 +102,16 @@ def mount_matrix(basis,mount):
     ry=np.array([[cy,0,sy],[0,1,0],[-sy,0,cy]],'f8')
     rz=np.array([[cz,-sz,0],[sz,cz,0],[0,0,1]],'f8')
     A=np.array([[-1,0,0],[0,0,1],[0,1,0]],'f8')
-    out=np.eye(4);out[:3,:3]=A@(rz@ry@rx)@np.diag(scale)@A.T@basis[:3,:3];out[:3,3]=A@np.asarray(pos,'f8')
+    # A COLLADA node can carry its author's cm -> m scale even if
+    # asset/unit says 1. Preserve it when replacing the editor pose with
+    # the selected literal mount; never use a sheared/ambiguous transform.
+    unit_factor=1.
+    if scene is not None:
+        sv=np.linalg.svd(scene[:3,:3]@np.linalg.inv(basis[:3,:3]),compute_uv=False)
+        if sv.min()<1e-8 or sv.max()/sv.min()>1.025:return None
+        unit_factor=float(np.mean(sv))
+        if abs(unit_factor-1)<.00001:unit_factor=1.
+    out=np.eye(4);out[:3,:3]=A@(rz@rx@ry)@np.diag(scale)@A.T@basis[:3,:3]*unit_factor;out[:3,3]=A@np.asarray(pos,'f8')
     return out
 
 def choose_flex_matrix(P,m,reference,mount=None):

@@ -47,7 +47,7 @@ def safe_name(label):
     return label
 
 def validate_options(options):
-    if not isinstance(options,dict) or not set(options)<= {'vehicle','configs','triangle_budget','include_audio','mass_regularization','quality_policy','engine_target','reference_mass_kg','allow_partial_exact'}:raise ValueError('Unknown converter options')
+    if not isinstance(options,dict) or not set(options)<= {'viewer_edits','track_delta_m','clearance_delta_m','vehicle','configs','triangle_budget','include_audio','mass_regularization','quality_policy','engine_target','reference_mass_kg','allow_partial_exact','crush_profile'}:raise ValueError('Unknown converter options')
     vehicle=options.get('vehicle')
     if vehicle is not None and not isinstance(vehicle,str):raise ValueError('Invalid vehicle ID')
     wanted=options.get('configs')
@@ -62,10 +62,13 @@ def validate_options(options):
     if type(mass) not in (int,float) or not math.isfinite(mass) or not 0<=mass<=1:raise ValueError('Invalid mass regularization')
     policy=options.get('quality_policy','strict')
     if policy not in ('strict','compatibility'):raise ValueError('Unknown quality policy')
+    crush=options.get("crush_profile","source")
+    if not isinstance(crush,str) or crush not in ("source","hard","realistic","soft"):raise ValueError("Invalid crush_profile")
+    if policy=="strict" and crush!="source":raise ValueError("Калибровка сминаемости меняет параметры кузова. Выберите совместимый режим или исходную сминаемость.")
     allow_partial_exact=options.get('allow_partial_exact',False)
     if type(allow_partial_exact) is not bool or (allow_partial_exact and policy!='strict'):raise ValueError('Partial exact export requires explicit strict policy')
-    target=options.get('engine_target','0.4.1')
-    if target not in ('0.4.0','0.4.1'):raise ValueError('Unknown engine target')
+    target=options.get('engine_target','0.4.4')
+    if target not in ('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4'):raise ValueError('Unknown engine target')
     reference=options.get('reference_mass_kg')
     if reference is not None and (type(reference) not in (int,float) or not math.isfinite(reference) or not 520<=reference<=8500):raise ValueError('Reference mass must be 520..8500 kg')
     return vehicle,wanted,budget,include,mass,policy,target,reference
@@ -109,6 +112,8 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
     if source==out_dir or source.is_dir() and out_dir.is_relative_to(source):raise ValueError('Choose a destination outside the source')
     if out_dir.exists():raise ValueError('Choose a fresh output directory')
     vehicle,wanted,budget,include,mass,policy,target,reference=validate_options(options or {})
+    from autoport_viewer import opts as viewer_opts
+    viewer_changes=viewer_opts(options or {})
     allow_partial_exact=(options or {}).get("allow_partial_exact",False)
     progress(callback,'extract','ZIP: имена, размеры и целостность структуры; без полной распаковки в RAM',8)
     start=time.monotonic()
@@ -134,7 +139,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
           'input':info,'warnings':['Physics is source-derived node/beam/slot reduction and numeric driveline; not a 1:1 BeamNG solver.',
           'Paint normals and topology retained; colors are baked from available local materials, not full source PBR. The game provides lighting/shadows.',
           'Unavailable base-game assets, nonliteral JBeam expressions, scripts/controllers, unsupported chassis layouts and missing audio are reported, never executed or fetched.'],
-          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.0.3','manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
+          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.1.0','crush_profile':(options or {}).get('crush_profile','source'),'manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
         fingerprints={};parts=[];calibration_delta=None;total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
         progress(callback,'scan',f"Найдено {len(available)} комплектаций; выбранных {len(selected)}",12,configCount=len(selected))
         # One converter at a time; per-variant output staged locally, not retained as Python objects.
@@ -150,7 +155,8 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                         if i==0:calibration={'reference_mass_kg':reference,'mass_reference_source':'user-supplied reference for '+cfg}
                         elif calibration_delta is None:raise ValueError('Reference configuration could not be reduced; no weight guessed for remaining presets')
                         else:calibration={'mass_calibration_delta':calibration_delta,'mass_reference_source':'static JBeam mass delta from user reference '+selected[0]['id']}
-                    blob,r=ap.convert(root,vehicle=cat['vehicle'],config=config_arg,triangle_budget=budget,include_audio=include,mass_regularization=mass,lamp_uv=(target=='0.4.1'),**calibration)
+                    calibration.update(viewer_edits=viewer_changes.get(cfg,[]),track_delta_m=(options or {}).get("track_delta_m",0),clearance_delta_m=(options or {}).get("clearance_delta_m",0))
+                    blob,r=ap.convert(root,crush_profile=(options or {}).get('crush_profile','source'),vehicle=cat['vehicle'],config=config_arg,triangle_budget=budget,include_audio=include,mass_regularization=mass,lamp_uv=(target!='0.4.0'),collision_044=(target=='0.4.4'),glass_zones=(target=='0.4.4'),shadow_proxy=(target=='0.4.4'),**calibration)
                     if reference is not None and i==0:
                         calibration_delta=r['rig']['source_fit_metadata']['mass_calibration']['delta_kg']
                         report['manual_reference_delta_kg']=calibration_delta
@@ -179,7 +185,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                     if b'PWR1' not in chunks:warn.append("No source driveline curve; game's baseline fallback.")
                     materials=r.get('material',{});missing_tex=materials.get('missing_or_unreadable_textures',[])
                     if missing_tex:warn.append(f'{len(missing_tex)} local textures unavailable/unreadable; no base-game asset was fetched')
-                    report['supported'].append({'id':cfg,'name':name,'mass_kg':r['rig']['mass_kg'],'triangles':r['body']['triangles'],
+                    report['supported'].append({'id':cfg,'name':name,'viewer_parts':r.get('viewer_parts',[]),'viewer_edits':viewer_changes.get(cfg,[]),'mass_kg':r['rig']['mass_kg'],'triangles':r['body']['triangles'],
                          'vertices':r['body']['vertices'],'nodes':r['rig']['nodes'],'beams':r['rig']['beams'],'wheels':r['rig']['wheels'],
                          'source_nodes':source_nodes,'source_beams':source_rig.get('source_beams',0),'source_body_triangles':r['body'].get('input_triangles'),
                          'target_adaptations':[
@@ -189,7 +195,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                             'Материалы: SCAR запекает доступный цвет в вершины, без полноценного PBR, прозрачности и оригинальной карты нормалей; освещение и тени рисует игра.'],
                          'mass_provenance':source_rig.get('mass_provenance'),'mass_calibration':source_rig.get('mass_calibration'),'lamps':r.get('lamps',{'version':0,'triangles':[0]*4}),
                          'source_fit_metadata':source_rig,'body_bounds_m':r.get('body_bounds'),'global_offset_m':r.get('global_offset'),
-                         'literal_source_hubs':r.get('literal_source_hubs_before_offset'),'wheel_mesh':r.get('wheel_mesh'),
+                         'literal_source_hubs':r.get('literal_source_hubs_before_offset'),'wheel_mesh':r.get('wheel_mesh'),'glass':r.get('glass',[]),'shadow_proxy':r.get('shadow_proxy'),'self_collision':r.get('self_collision'),'visual_exclusions':r.get('visual_exclusions',[]),
                          'source_geometry':r.get('source_geometry'),'normal_qa':normal_qa,'material':{'sampled_textures':len(materials.get('sampled_local_textures',[])),
                            'cooked_texture_aliases':materials.get('cooked_texture_aliases',[]),'missing_uv':materials.get('missing_uv',[]),'missing_texture_count':len(missing_tex),'missing_or_unreadable_textures':missing_tex[:100],
                            'paint_materials':materials.get('paint_materials'),'approximations':materials.get('approximations',[])[:60]},
@@ -244,12 +250,13 @@ def main():
     parser=argparse.ArgumentParser(description='SteelSpring browser-snapshot offline data converter')
     parser.add_argument('source',type=Path);parser.add_argument('--list',action='store_true')
     parser.add_argument('--out',type=Path);parser.add_argument('--vehicle');parser.add_argument('--config',action='append')
-    parser.add_argument('--triangle-budget',type=int,default=150000);parser.add_argument('--compatibility',action='store_true');parser.add_argument('--include-audio',action='store_true');parser.add_argument('--engine-target',choices=('0.4.0','0.4.1'),default='0.4.1')
+    parser.add_argument('--triangle-budget',type=int,default=150000);parser.add_argument('--compatibility',action='store_true');parser.add_argument('--include-audio',action='store_true');parser.add_argument('--engine-target',choices=('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4'),default='0.4.4')
+    parser.add_argument('--crush-profile',choices=('source','hard','realistic','soft'),default='source')
     args=parser.parse_args()
     if args.list:
         print(json.dumps(catalog(args.source,args.vehicle),ensure_ascii=False,indent=2));return
     if not args.out:parser.error('--out requires a fresh directory')
-    options={'quality_policy':'compatibility' if args.compatibility else 'strict','triangle_budget':args.triangle_budget,'include_audio':args.include_audio,'engine_target':args.engine_target}
+    options={'quality_policy':'compatibility' if args.compatibility else 'strict','triangle_budget':args.triangle_budget,'include_audio':args.include_audio,'engine_target':args.engine_target,'crush_profile':args.crush_profile}
     if args.vehicle:options['vehicle']=args.vehicle
     if args.config:options['configs']=args.config
     def show(row):print(row.get('stage',''),row.get('message',''),flush=True)

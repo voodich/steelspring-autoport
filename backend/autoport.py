@@ -14,7 +14,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 MAX_PACKAGE=64*1024*1024
 MAX_FILES=10000;MAX_FILE=384*1024*1024;MAX_TOTAL=2*1024*1024*1024;MAX_TEXT=32*1024*1024
 DATA_EXT={'.pc','.jbeam','.json','.dae','.dts','.obj','.mtl','.glb','.png','.jpg','.jpeg','.dds','.tga','.bmp','.webp','.wav','.ogg'}
-CHUNKS={b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI',b'LAMP'}
+CHUNKS={b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI',b'LAMP',b'GLAS',b'SHDW',b'COLL'}
 class AutoPortError(ValueError):pass
 def require(test,msg):
     if not test:raise AutoPortError(msg)
@@ -334,7 +334,7 @@ def resolve_parts(parts,config,vdir,notes):
     if missing:notes.add(f'{len(missing)} selected/default parts unavailable (often game/common dependencies)')
     if not selected:notes.add('No static JBeam part selection; geometry/rig fallback only')
     return selected,sorted(missing),main
-def flex_owners(selected,notes,preserve_static_hub_parts=False):
+def flex_owners(selected,notes,preserve_static_hub_parts=False,group_roles=None):
     from autoport_flex_transform import is_nonrotating_hub_mesh,flex_mounts
     mounts,_=flex_mounts(selected) if preserve_static_hub_parts else ({},{})
     owners={};wheel_names=collections.defaultdict(list);duplicates=0
@@ -357,7 +357,8 @@ def flex_owners(selected,notes,preserve_static_hub_parts=False):
             for group in groups:
                 if not isinstance(group,str):continue
                 m=re.search(r'(?:wheelhub|wheel|tire|tyre)_([FR][LR])(?:[12])?(?:$|[_\.])',group,re.I)
-                if m and name not in wheel_names[m.group(1).upper()]:wheel_names[m.group(1).upper()].append(name)
+                side=(group_roles or {}).get(group) or (m.group(1).upper() if m else None)
+                if side and name not in wheel_names[side]:wheel_names[side].append(name)
     if duplicates:notes.add(f'{duplicates} repeated flexbody mesh reference(s) deduplicated; repeated wheel instances represented by WHEL')
     return owners,dict(wheel_names)
 def bounds(meshes):
@@ -412,19 +413,29 @@ def make_wheels(meshes,wheel_groups,notes,source_hubs=None):
     names=collections.defaultdict(list);source_hubs=source_hubs or {}
     for m in meshes:
         if m.wheel:names[m.name].append(m)
-    result=[];units={}
+    from autoport_wheel_frame import wheel_axis_view,identify_tire_names
+    result=[];units={};axis_views={};tire_roles={}
     for side,nn in sorted(wheel_groups.items()):
         blocks=[m for name in nn for m in names.get(name,[])]
         if not blocks:continue
         tires=[m for m in blocks if any(x in m.name.lower() for x in ('tire','tyre','tread'))]
+        if not tires:
+            tire_names=identify_tire_names(blocks,source_hubs.get(side))
+            tires=[m for m in blocks if m.name in tire_names]
+            if tires:notes.add(side+': nonstandard tire geometry confirmed by authored radius, width and rotating groups')
+        tire_roles[side]={m.name for m in tires}
         procedural=not bool(tires);rim_radius=None
         if procedural:
             # Unknown stock tire dependency: preserve visible source rim.
             blocks=[m for m in blocks if not any(k in m.name.lower() for k in ('brake','disc','hub','caliper','axle','dust','knuckle','upright'))]
             if not blocks:continue
         prefer=tires or blocks
-        lo,hi=bounds(prefer);c=(lo+hi)*.5
-        width=float(hi[0]-lo[0]);radius=float(max(hi[1]-lo[1],hi[2]-lo[2])*.5)
+        view=wheel_axis_view(prefer,source_hubs.get(side))
+        if view is None:
+            notes.add(side+': spinning mesh axis/dimensions ambiguous; not using it as a wheel template');continue
+        axis,c,span=view;axis_views[side]=axis
+        if not np.array_equal(axis,np.eye(3)):notes.add(side+': rotated source spinning template into measured wheel-axis coordinates')
+        width=float(span[0]);radius=float(max(span[1:])*.5)
         if not(.03<=width<=1.5 and .10<=radius<=1.5):continue
         if procedural:
             nominal=source_hubs.get(side,{})
@@ -448,6 +459,9 @@ def make_wheels(meshes,wheel_groups,notes,source_hubs=None):
         candidate=[];valid=True
         for m in rows:
             P=(m.P-c).astype('f4');N=m.N.copy();I=m.I.copy()
+            A=axis_views[selected]
+            if not np.array_equal(A,np.eye(3)):
+                P=(P@A.T).astype('f4');N=(N@A.T).astype('f4')
             if not assembled:
                 P[:,[0,2]]*=-1;N[:,[0,2]]*=-1
             elif c[0]<0:
@@ -461,9 +475,9 @@ def make_wheels(meshes,wheel_groups,notes,source_hubs=None):
                 notes.add('Incompatible auxiliary wheel mechanical template omitted from local spinning mesh: '+name);continue
             notes.add('Primary source rim/tire local shape outside WHEL normalized limits');return None,result,None
         merged.extend(candidate);kept_names.append(name)
-    if not merged or not any(not wheel_aux_mesh(n) and not any(k in n.casefold() for k in ('tire','tyre','tread')) for n in kept_names):
+    if not merged or not any(not wheel_aux_mesh(n) and n not in tire_roles[selected] for n in kept_names):
         notes.add('No verified source rim in coherent local wheel mesh; full procedural fallback');return None,result,None
-    if not procedural and not any(any(k in n.casefold() for k in ('tire','tyre','tread')) for n in kept_names):
+    if not procedural and not any(n in tire_roles[selected] for n in kept_names):
         notes.add('No verified source tire in coherent local wheel mesh; full procedural fallback');return None,result,None
     if procedural:
         merged.append(procedural_tire_mesh(rim_radius/radius))
@@ -777,7 +791,7 @@ def validate_lamp_metadata(car,q):
         front=np.concatenate(groups[:2]);require(np.all(cnt[m]==3) and np.all(np.isin(m,front)) and np.array_equal(np.unique(ix[m]),uv),'LAMP v2 UV-to-lens domain mismatch')
     require(off==len(q) and bool(seen),'Empty or trailing LAMP metadata')
 
-def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None,projected=None,want_uv=False):
+def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None,glow_domains=None,glow_evidence=None,projected=None,want_uv=False,shadow_out=None,glass_out=None,glass_palette=None,glass_overrides=None):
     pnodes=np.asarray([n['pos'] for n in rig['nodes']],dtype='f4');zones=np.asarray([n['zone'] for n in rig['nodes']])
     anchor={int(w['anchor']) for w in rig['wheels']}
     base=np.array([i for i,z in enumerate(zones) if z!=4 and i not in anchor],dtype='i4')
@@ -805,7 +819,13 @@ def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None
     _,keep,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
     P=P[keep];N=N[keep];C=C[keep];D=D[keep];I=remap[I]
     valid_tri=(I[:,0]!=I[:,1])&(I[:,1]!=I[:,2])&(I[:,2]!=I[:,0])
+    from autoport_viewer import source_groups
+    rig["_viewer_groups"]=source_groups(meshes,valid_tri)
     I=I[valid_tri]
+    if shadow_out is not None:
+        from autoport_visual_policy import shadow_ordinals
+        ordinals,report=shadow_ordinals(meshes,valid_tri,I)
+        shadow_out.clear();shadow_out.update(ordinals=ordinals,report=report)
     if projected is not None and lamp_out is not None:
         from autoport_optics import slot_faces,attach
         blocks=[]
@@ -888,6 +908,9 @@ def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None
                     # source label rather than guessing another slot.
                     xyz=P[I[ordinals]];sx=1 if k&1 else -1;sz=1 if k>=2 else -1
                     if np.all(xyz[:,:,0]*sx>0) and np.all(xyz[:,:,2]*sz>0):lamp_out[k]=ordinals.astype(int).tolist()
+    if glass_out is not None:
+        from autoport_glass import groups
+        glass_out[:]=groups(meshes,rig,I,valid_tri,glass_palette,glass_overrides)
     require(len(P)<=120000 and len(I)<=200000,f'Mobile mesh limit: actual {len(P)} vertices / {len(I)} triangles, caps 120k / 200k')
     ids=np.zeros((len(P),4),dtype='i4');weights=np.zeros((len(P),4),dtype='f4')
     for domain in np.unique(D):
@@ -925,7 +948,16 @@ def validate_chunks(chunks):
     magic,version,N,B,W,V,I=struct.unpack_from('<4s6I',car)
     require(magic==b'SCAR' and version==1 and 4<=N<=512 and B<=16384 and 2<=W<=12 and 0<V<=120000 and 3<=I<=600000 and I%3==0,'SCAR mobile count limits')
     require(len(car)==28+20*N+24*B+36*W+68*V+4*I,'SCAR payload size')
+    if b'COLL' in chunks:
+        from autoport_collision import validate as validate_collision
+        validate_collision(car,chunks[b'COLL'])
+    if b'GLAS' in chunks:
+        from autoport_glass import validate as validate_glass
+        validate_glass(car,chunks[b'GLAS'])
     if b'LAMP' in chunks:validate_lamp_metadata(car,chunks[b'LAMP'])
+    if b'SHDW' in chunks:
+        from autoport_visual_policy import validate_shadow_metadata
+        validate_shadow_metadata(car,chunks[b'SHDW'])
     if b'WHEL' in chunks:
         q=chunks[b'WHEL'];require(len(q)>=16,'Short WHEL')
         magic,version,V,I=struct.unpack_from('<4sIII',q)
@@ -952,7 +984,7 @@ def validate_chunks(chunks):
 def pack_sspk(chunks):
     validate_chunks(chunks)
     # Stable chunk ordering for deterministic local conversions.
-    order=[k for k in (b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI',b'LAMP') if k in chunks]
+    order=[k for k in (b'NAME',b'CARB',b'WHEL',b'PWR1',b'AUDI',b'LAMP',b'GLAS',b'SHDW',b'COLL') if k in chunks]
     size=8+sum(12+len(chunks[k]) for k in order)
     require(size<=MAX_PACKAGE,'SSPK package exceeds 64 MiB')
     result=bytearray(struct.pack('<4sHH',b'SSPK',1,len(order)))
@@ -961,7 +993,7 @@ def pack_sspk(chunks):
     return bytes(result)
 def unpack_sspk(data):
     require(8<=len(data)<=MAX_PACKAGE,'SSPK size limit');magic,v,n=struct.unpack_from('<4sHH',data)
-    require(magic==b'SSPK' and v==1 and 2<=n<=6,'SSPK header')
+    require(magic==b'SSPK' and v==1 and 2<=n<=len(CHUNKS),'SSPK header')
     p=8;c={}
     for _ in range(n):
         require(p+12<=len(data),'Truncated SSPK record')
@@ -1004,13 +1036,16 @@ def explicit_config_mass(vdir,files,pc,notes):
     return float(weights[0]),'exact selected '+candidates[0].name+' explicit kg metadata'
 
 
-def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audio=False,mass_regularization=.5,lamp_uv=False,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None):
+def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audio=False,mass_regularization=.5,lamp_uv=False,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None,crush_profile="source",shadow_proxy=False,glass_zones=False,glass_overrides=None,viewer_edits=(),track_delta_m=0,clearance_delta_m=0,collision_044=False):
     """Return (SSPK bytes, JSON-serializable provenance and warning report).
     The input is a local path. For ZIP, safe ephemeral staging is deleted before return.
     """
     require(isinstance(triangle_budget,int) and 5000<=triangle_budget<=150000,'Triangle budget 5000..150000 required')
     require(isinstance(mass_regularization,(float,int)) and not isinstance(mass_regularization,bool) and math.isfinite(mass_regularization) and 0<=mass_regularization<=1,'Mass regularization must be finite 0..1')
     require(type(lamp_uv) is bool,'lamp_uv must be a boolean (opt-in for SteelSpring 0.4.1+)')
+    require(type(collision_044) is bool and type(shadow_proxy) is bool and type(glass_zones) is bool,'Invalid GLAS/SHDW capability option')
+    require(glass_overrides is None or isinstance(glass_overrides,dict),'Expected a glass override mapping')
+    require(not glass_overrides or glass_zones,'Glass overrides require enabled GLAS')
     mass_regularization=float(mass_regularization)
     source=pathlib.Path(source);notes=set()
     with input_tree(source) as (root,files,input_report):
@@ -1041,7 +1076,11 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         selected_dirs={x for x in selected_part_asset_dirs.values() if x}
         local=[f for f in files if f.is_relative_to(vdir) or common_asset(source_root,f) or supplemental_vehicle(source_root,f,vdir) in selected_dirs]
         has_dae=any(f.suffix.casefold()=='.dae' for f in local)
-        owners,wgroups=flex_owners(selected,notes,preserve_static_hub_parts=has_dae)
+        from autoport_rig import read_source,literal_wheel_centers
+        from autoport_wheel_frame import bind_wheel_roles
+        raw_hubs,raw_links,source_vars=read_source(selected,cfg,1,np.zeros(3),'beamng',[])
+        group_roles=bind_wheel_roles(selected,raw_hubs,notes)
+        owners,wgroups=flex_owners(selected,notes,preserve_static_hub_parts=has_dae,group_roles=group_roles)
         from autoport_flex_transform import inactive_flex_names
         inactive={n:g for n,g in inactive_flex_names(parts,selected).items() if n in owners}
         if inactive:
@@ -1050,8 +1089,6 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             wgroups={s:[n for n in names if n not in inactive] for s,names in wgroups.items()}
             require(owners,'All named flexbodies reference inactive source groups; no valid selected geometry')
         wheel_names=set(n for q in wgroups.values() for n in q)
-        from autoport_rig import read_source,literal_wheel_centers
-        raw_hubs,_,source_vars=read_source(selected,cfg,1,np.zeros(3),'beamng',[])
         source_hubs=literal_wheel_centers(selected,cfg,raw_hubs,source_vars)
         from autoport_flex_transform import flex_reference_points,flex_mounts,is_nonrotating_hub_mesh
         flex_refs=flex_reference_points(selected,cfg,raw_hubs) if owners else {}
@@ -1098,6 +1135,10 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             if absent:notes.add(f'{len(absent)} selected flexbody mesh names missing from local DAE/DTS (possibly common assets or props)')
         else:
             absent=[];notes.add('No named flexbody map: standalone geometry imported without stock part filtering')
+        from autoport_visual_policy import filter_visual
+        meshes,visual_exclusions=filter_visual(meshes)
+        if visual_exclusions:notes.add(f'Excluded {len(visual_exclusions)} proven visual-effect/technical/duplicate-LOD material blocks')
+        require(meshes,'No retained visible geometry after visual policy')
         wgroups=reclassify_full_axle_meshes(meshes,wgroups,source_hubs,notes)
         wraw,wcenters,wreport=make_wheels(meshes,wgroups,notes,source_hubs)
         if wraw is None:notes.add('No complete local source rim+tire mesh; runtime procedural wheel')
@@ -1136,6 +1177,14 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         if max(abs((lo+hi)[[0,2]]*.5))>10:
             offset[[0,2]]=-(lo+hi)[[0,2]]*.5
             notes.add('Geometry origin far from local car; center inferred')
+        if all(n in source_hubs for n in ('FL','FR','RL','RR')):
+            # Center only a supported left/right translation, not a lopsided
+            # body using a decorative mirror/spoiler bounding box.
+            spans=[sorted(source_hubs[a+s]['center'][0] for s in 'LR') for a in 'FR']
+            mids=[(l+r)*.5 for l,r in spans];center=float(np.mean(mids))
+            if abs(center)>.001 and abs(mids[0]-mids[1])<.025 and all(.5<r-l<3. for l,r in spans):
+                if lo[0]-.15<=min(x[0] for x in spans) and max(x[1] for x in spans)<=hi[0]+.15:
+                    offset[0]=-center;notes.add('Chassis and physical wheels centered together on the verified axle midline')
         if np.any(offset):
             for m in body:m.P+=offset
             for w in wcenters:w['center']=(np.asarray(w['center'])+offset).tolist()
@@ -1150,18 +1199,37 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 ids=np.unique(np.r_[np.linspace(0,len(positions)-1,23994).astype('i8'),positions.argmin(0),positions.argmax(0)])
                 positions=positions[ids]
             geometry['meshes'].append({'name':name,'part':part,'positions':positions})
-        from autoport_rig import build_rig,pack_powertrain
+        from autoport_rig import build_rig,pack_powertrain,apply_crush_profile
         if reference_mass_kg is None and mass_calibration_delta is None:
             reference_mass_kg,mass_reference_source=explicit_config_mass(vdir,files,pc,notes)
-        try:rig,pwr,warnings=build_rig(selected,cfg,geometry,source_axes='beamng',mass_regularization=mass_regularization,reference_mass_kg=reference_mass_kg,mass_calibration_delta=mass_calibration_delta,mass_reference_source=mass_reference_source)
+        try:rig,pwr,warnings=build_rig(selected,cfg,geometry,collision_semantics=collision_044,source_axes='beamng',mass_regularization=mass_regularization,reference_mass_kg=reference_mass_kg,mass_calibration_delta=mass_calibration_delta,mass_reference_source=mass_reference_source)
         except ValueError as exc:
             if 'Unsupported vehicle dimensions' in str(exc):
                 top=max(body,key=lambda m:float(m.P[:,1].max()));bottom=min(body,key=lambda m:float(m.P[:,1].min()))
                 raise AutoPortError(str(exc)+f': actual body {sz[0]:.3f} x {sz[1]:.3f} x {sz[2]:.3f} m; top {top.name} y={float(top.P[:,1].max()):.3f}, bottom {bottom.name} y={float(bottom.P[:,1].min()):.3f}') from exc
             raise
+        crush=apply_crush_profile(rig,crush_profile)
+        if crush:
+            rig["autoport_report"]["crush_profile"]=crush
+            notes.add("Opt-in crush calibration: "+crush_profile+"; not a measured crash model")
         bind_authored_door_glass(selected,rig,(m.name for m in body),notes)
         notes.update(str(w) for w in warnings)
         require(4<=len(rig['nodes'])<=512 and len(rig['beams'])<=16384 and 2<=len(rig['wheels'])<=12,'Mobile rig capacity exceeded')
+        from autoport_viewer import valid_edits,remove_hidden
+        custom=valid_edits(viewer_edits)
+        if any(v=="glass" for v in custom.values()) and not glass_zones:raise ValueError("Manual breakable glass requires SteelSpring 0.4.4")
+        if glass_zones and custom:
+            glass_overrides=dict(glass_overrides or {})
+            glass_overrides.update({"|".join(k):("glass" if v=="glass" else "body") for k,v in custom.items() if v!="hide"})
+        body=remove_hidden(body,custom)
+        if track_delta_m or clearance_delta_m:
+            from autoport_wheel_frame import apply_wheel_adjustments
+            apply_wheel_adjustments(rig,track_delta_m,clearance_delta_m)
+        col_model=None;col_report=None
+        if collision_044:
+            from autoport_collision import gen as collision_gen,cross_brace
+            col_model,col_report=collision_gen(rig,selected,raw_hubs,body,offset,notes)
+            if col_model:col_report['added_braces']=cross_brace(rig,raw_links)
         raw_body=body;rawtri=sum(len(m.I) for m in raw_body)
         lod_quality=[]
         body=simplify_meshes(raw_body,triangle_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)
@@ -1172,17 +1240,19 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         if not any(m.name in ('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R') for m in raw_body):
             slots=prepare(raw_body,selected,pal)
             if any(s is not None for s in slots):projected=slots
+        shadow_out={} if shadow_proxy else None
         lamp_lists=[];lamp_extra={};glow_evidence=[];glow_domains={} if projected is not None and all(s is not None for s in projected) else authored_glowmap_domains(selected,pal,raw_body)
         lamp_tex=verified_bmw_lamp_texture(selected,pal) if lamp_uv and any(getattr(m,'source_lamp_uv',None) is not None for m in raw_body) else None
+        glass_out=[] if glass_zones else None
         try:
-            verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv)
+            verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv,shadow_out,glass_out,pal,glass_overrides)
         except AutoPortError as exc:
             if 'Mobile mesh limit' not in str(exc):raise
             retry_budget=max(5000,round(triangle_budget*.60))
             notes.add(f'Conservative LOD source retry at target {retry_budget}; mobile limits apply after skin welding')
             lod_quality=[]
             body=simplify_meshes(raw_body,retry_budget,ROOT/'tools/bmw_simplify.cjs',notes,lod_quality)
-            try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv)
+            try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv,shadow_out,glass_out,pal,glass_overrides)
 
             except AutoPortError as second:
                 if 'Mobile mesh limit' not in str(second):raise
@@ -1191,15 +1261,48 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 ratio=min(.78,112000/int(hit[1]),188000/int(hit[2]))*.86 if hit else .62
                 notes.add('Ordinary source paint LOD over mobile limit; attempting normal/color-aware gated contractions: '+str(second))
                 body=shading_preserving_relief(body,notes,lod_quality,ratio)
-                try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv)
+                try:verts,inds=skin(body,rig,lamp_lists,lamp_extra,raw_body,lamp_tex,glow_domains,glow_evidence,projected,lamp_uv,shadow_out,glass_out,pal,glass_overrides)
                 except AutoPortError as third:
                     if 'Mobile mesh limit' not in str(third):raise
                     raise AutoPortError('Source-preserving normal-aware LOD exceeds mobile caps; further model-specific tuning needed: '+str(third)) from third
         if sum(len(m.I) for m in body)>triangle_budget*1.12:notes.add('Requested LOD target exceeded to preserve source material boundaries, shape and surface coverage')
+        # Only audited source-optical domains, not a user-retagged painted surface,
+        # may automatically remove faces from the shadow subset.
+        source_lamp_faces={i for slot in lamp_lists for i in slot} if shadow_out is not None else set()
+        from autoport_viewer import manual_lamps
+        if custom and not rig["_viewer_groups"]:raise AutoPortError("Too many selectable surfaces for manual overrides; reset edits or split the source mesh ranges")
+        manual_lamps(rig["_viewer_groups"],inds,verts,lamp_lists,lamp_extra,custom)
         car=binary(rig,verts,inds)
         display=label(info,vdir,pc)
         chunks={b'NAME':display.encode('utf-8'),b'CARB':car}
+        if col_model:
+            from autoport_collision import pack as pack_collision
+            chunks[b'COLL']=pack_collision(car,col_model)
+        pane_report=[]
+        if glass_out:
+            from autoport_glass import pack as pack_glass, KINDS
+            panes,skipped=glass_out
+            from autoport_glass import source_rules
+            panes=source_rules(panes,selected,lamp_lists,notes)
+            for why in skipped:notes.add('Glass omitted: '+why)
+            if panes:chunks[b'GLAS']=pack_glass(car,panes)
+            pane_report=[dict(id=q['id'],kind=KINDS[q['kind']],meshes=q['meshes'],owner=q['owner'],triangles=len(q['tri']),nodes=len(q['nodes']),beams=len(q['beams']),threshold=q['threshold'],threshold_source=q['threshold_source']) for q in panes]
         if any(lamp_lists):chunks[b'LAMP']=pack_lamp_metadata(car,lamp_lists,lamp_extra or None)
+        if shadow_out is not None and shadow_out.get('ordinals'):
+            from autoport_visual_policy import pack_shadow_metadata
+            kept=shadow_out['ordinals']
+            final_lamp_faces={i for slot in lamp_lists for i in slot}
+            confirmed=source_lamp_faces & final_lamp_faces
+            removed_optical=set(kept)&confirmed
+            if removed_optical:kept=[i for i in kept if i not in removed_optical]
+            covered=set(kept)
+            cap_counts={p['id']:len(covered.intersection(p['tri'])) for p in (panes if glass_out else ())}
+            shadow_out['report'].update(shadow_triangles=len(kept),removed_triangles=len(inds)//3-len(kept),
+                removed_confirmed_lamp_faces=len(removed_optical),manual_only_lamp_faces_retained=len(covered&(final_lamp_faces-source_lamp_faces)),
+                actual_pane_cap_triangles=sum(cap_counts.values()),actual_pane_caps=cap_counts,
+                pane_cap_policy='existing opaque depth-only cabin window caps, intersected with surviving deformed triangle IDs; no synthesized walls')
+            if kept and len(kept)<len(inds)//3:chunks[b'SHDW']=pack_shadow_metadata(car,kept)
+        shadow_report=dict(enabled=b'SHDW' in chunks,**(shadow_out.get('report',{}) if shadow_out else {}))
         lamp_counts=[len(g) for g in lamp_lists] if any(lamp_lists) else [0]*4
         lamp_report=dict(version=2 if lamp_extra and b'LAMP' in chunks else 1 if b'LAMP' in chunks else 0,triangles=lamp_counts,source_uv_vertices=len(lamp_extra.get('uv',[])),source_mask_bytes=len(lamp_extra.get('texture',b'')),source_mask_sha256=hashlib.sha256(lamp_extra['texture']).hexdigest() if lamp_extra.get('texture') else None,authored_glowmap_domains=glow_evidence,omitted_glowmap_domains=[x for x in glow_domains.values() if x and x.get('v1_allowed') is False],glowmap_unambiguous_domain_count=sum(x is not None for x in glow_domains.values()),glowmap_excluded_domain_count=sum(x is None for x in glow_domains.values()),representation='v2 exact retained source UV mask' if lamp_extra else 'v1 uniform tagged material domain; authored glow texture and individual high/low controls are not stored' if b'LAMP' in chunks else 'no verified retained lamp domain')
         if projected is not None:
@@ -1221,27 +1324,35 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 'lod_quality':lod_quality,'rig':{'nodes':len(rig['nodes']),'beams':len(rig['beams']),'wheels':len(rig['wheels']),
                 'source_fit_metadata':rig.get('autoport_report',rig.get('qa',rig.get('provenance',{}))),'part_groups':{str(k):len(v) for k,v in rig.get('part_groups',{}).items()},
                 'mass_kg':sum(float(n['mass']) for n in rig['nodes'])},
-                'lamps':lamp_report,'wheel_mesh':wreport,'geometry_wheel_centers':wcenters,'literal_source_hubs_before_offset':source_hubs,'powertrain':pwr,'audio':audio,'include_audio_requested':bool(include_audio),
+                'lamps':lamp_report,'visual_exclusions':visual_exclusions,'shadow_proxy':shadow_report,'wheel_mesh':wreport,'geometry_wheel_centers':wcenters,'literal_source_hubs_before_offset':source_hubs,'powertrain':pwr,'audio':audio,'include_audio_requested':bool(include_audio),
                 'chunks':{k.decode():{'bytes':len(v),'sha256':hashlib.sha256(v).hexdigest()} for k,v in chunks.items()},
                 'bytes':len(pack),'sha256':hashlib.sha256(pack).hexdigest(),'warnings':sorted(notes),
                 'limitations':['Only local static supported geometry and JBeam numeric data; not a BeamNG runtime or equivalent solver.',
                    'SCAR v1 baked colors, no PBR, transparency, dynamic decals, skeletal animation, game Lua/controller execution or missing base-game dependencies. Topology-aware LOD preserves visible source coverage; hidden technical details may use coarser normal and baked color seams.',
                    'Rigid-body/suspension and deformable node-beam reduction approximations; unsupported parts and fallback values are reported.']}
+        if col_report:report['self_collision']=col_report
+        if glass_zones:report['glass']=pane_report
         # Validate that external callers can serialize reports without numpy types.
         report=json.loads(json.dumps(report,ensure_ascii=False,allow_nan=False,default=lambda v:v.tolist() if isinstance(v,np.ndarray) else v.item() if isinstance(v,np.generic) else str(v)))
+        report["viewer_parts"]=rig.get("_viewer_groups",[])
+        if custom:report["viewer_edits_applied"]=[{"name":k[0],"part":k[1],"material":k[2],"role":v} for k,v in sorted(custom.items())]
         return pack,report
 def main(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('source',type=pathlib.Path);ap.add_argument('--vehicle');ap.add_argument('--config')
     ap.add_argument('--out',type=pathlib.Path,required=True);ap.add_argument('--report',type=pathlib.Path)
     ap.add_argument('--triangle-budget',type=int,default=70000);ap.add_argument('--include-audio',action='store_true');ap.add_argument('--mass-regularization',type=float,default=.5);ap.add_argument('--lamp-uv',action='store_true',help='Opt into source UV LAMP v2 for SteelSpring 0.4.1+; default old v1 compatible')
+    ap.add_argument('--crush-profile',choices=('source','hard','realistic','soft'),default='source')
+    ap.add_argument('--glass-zones',action='store_true',help='Opt into GLAS for SteelSpring 0.4.4+')
+    ap.add_argument('--shadow-proxy',action='store_true',help='Opt into SHDW for SteelSpring 0.4.4+')
+    ap.add_argument('--collision-044',action='store_true',help='Opt into source closure contact surfaces (COLL) for SteelSpring 0.4.4+')
     args=ap.parse_args(argv);target=args.out.resolve();src=args.source.resolve()
     require(target.suffix.lower()=='.sspk','Output must end in .sspk')
     require(not (src.is_dir() and target.is_relative_to(src)) and target!=src,'Output must not overwrite/enter source mod')
     report=(args.report or target.with_suffix('.json')).resolve()
     require(report!=target and report!=src and not(src.is_dir() and report.is_relative_to(src)),'Report must be outside source and package')
     require(not target.exists() and not report.exists(),'Refusing to overwrite an existing output or report; choose a fresh path')
-    blob,result=convert(src,vehicle=args.vehicle,config=args.config,triangle_budget=args.triangle_budget,include_audio=args.include_audio,mass_regularization=args.mass_regularization,lamp_uv=args.lamp_uv)
+    blob,result=convert(src,collision_044=args.collision_044,crush_profile=args.crush_profile,glass_zones=args.glass_zones,shadow_proxy=args.shadow_proxy,vehicle=args.vehicle,config=args.config,triangle_budget=args.triangle_budget,include_audio=args.include_audio,mass_regularization=args.mass_regularization,lamp_uv=args.lamp_uv)
     target.parent.mkdir(parents=True,exist_ok=True);report.parent.mkdir(parents=True,exist_ok=True)
     with target.open('xb') as f:f.write(blob)
     with report.open('x',encoding='utf-8') as f:json.dump(result,f,ensure_ascii=False,indent=2)

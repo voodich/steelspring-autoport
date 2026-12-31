@@ -7,8 +7,12 @@
   <meta name="theme-color" content="#111721">
   <title>SteelSpring · Конвертер автомобилей</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=6.0.3">
-  <script defer src="ui.js?v=6.0.3"></script>
+  <link rel="stylesheet" href="styles.css?v=6.1.0">
+  <link rel="stylesheet" href="viewer.css?v=6.1.0">
+  <script defer src="viewer-data.js?v=6.1.0"></script>
+  <script defer src="viewer-gl.js?v=6.1.0"></script>
+  <script defer src="viewer-ui.js?v=6.1.0"></script>
+  <script defer src="ui.js?v=6.1.0"></script>
 </head>
 <body>
   <div class="wrap">
@@ -25,7 +29,7 @@
         <p class="eyebrow"><span>BEAMNG.DRIVE</span><span aria-hidden="true">→</span><span>STEELSPRING</span></p>
         <h1>Твой автомобиль.<br><span>В мобильной игре.</span></h1>
         <p class="lede">Выбери ZIP-архив мода. Конвертер обработает найденные комплектации и соберёт один пакет SSPF для гаража (SSPK, если комплектация только одна).</p>
-          <p class="muted beta-note"><strong>AutoPort 6.0.3 · совместимость по умолчанию.</strong> Используются доступные данные исходного мода; неполные данные могут быть приближёнными. Непереносимые комплектации и причины будут перечислены. Большие ZIP на телефоне могут конвертироваться долго.</p>
+          <p class="muted beta-note"><strong>AutoPort 6.1.0 · совместимость по умолчанию.</strong> Используются доступные данные исходного мода; неполные данные могут быть приближёнными. Непереносимые комплектации и причины будут перечислены. Большие ZIP на телефоне могут конвертироваться долго.</p>
       </section>
 
       <div class="grid">
@@ -51,12 +55,17 @@
           <div class="info"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M10 9v5M10 5.7v.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><span>Совместимый режим собирает только поддерживаемые комплектации. Для полного исходного набора деталей выбери строгую проверку и при необходимости добавь архивы ресурсов.</span></div>
           <details class="asset-extra"><summary>Подключить ZIP общих и штатных ресурсов <small>(необязательно)</small></summary><p class="muted">Если мод ссылается на штатные детали или текстуры, добавь свои архивы с путями <code>vehicles/common/</code>, <code>vehicles/&lt;модель&gt;/</code> или <code>art/</code>. Не более 4 архивов, общий размер вместе с модом до 1 ГиБ. Ничего не скачивается из BeamNG.</p><input type="file" id="assetInputs" accept=".zip,application/zip" multiple aria-label="Локальные ZIP общих ресурсов"></details>
           <label class="engine-target" for="engineTarget"><span>Версия SteelSpring</span>
-            <select id="engineTarget"><option value="0.4.1" selected>0.4.1 / 0.4.2 · точная оптика LAMP v2</option><option value="0.4.0">0.4.0 · LAMP v1 (без UV-свечения)</option></select>
-            <small>Новый формат свечения импортируется в 0.4.1 и выше. Фары размечаются только по подтверждённым материалам источника.</small></label>
+            <select id="engineTarget"><option value="0.4.4" selected>0.4.4 — оптика, стёкла, тени и коллизии кузова</option><option value="0.4.3">0.4.3 — LAMP v2</option><option value="0.4.2">0.4.2 — LAMP v2</option><option value="0.4.1">0.4.1 — LAMP v2</option><option value="0.4.0">0.4.0 — LAMP v1</option></select>
+            <small>Только для 0.4.4: зоны разрушаемых стёкол (GLAS), геометрия тени (SHDW) и коллизии навесных деталей (COLL). Для 0.4.0–0.4.3 сохраняется прежний формат. В отчёте видно, какие зоны найдены в исходнике, а какие восстановлены приближённо.</small></label>
           <details class="advanced-calibration"><summary>Дополнительно: контрольная масса</summary>
             <label for="referenceMass">Известная масса первой выбранной комплектации, кг</label>
             <input id="referenceMass" type="number" min="520" max="8500" step="0.1" inputmode="decimal" placeholder="Авто: по узлам JBeam">
             <small>Оставь пустым для исходной оценки. Если масса измерена, введи её: остальные комплектации сохранят разницу масс по JBeam. Не исправляет отсутствующие детали. Оценка, источник и поправка попадут в JSON.</small></details>
+<details class="advanced-calibration ssv-controls"><summary>Геометрия колёс и сминаемость</summary>
+<label for="ssvCrush">Сминаемость импортируемого кузова</label><select id="ssvCrush"><option value="source">Исходная калибровка</option><option value="hard">Жёсткий</option><option value="realistic">Реалистичный</option><option value="soft">Мягкий</option></select>
+<label for="ssvTrack">Изменение общей ширины колеи <output id="ssvTrackN">0 см</output></label><input type="range" min="-12" max="12" value="0" step="1" id="ssvTrack">
+<label for="ssvClear">Изменение клиренса <output id="ssvClearN">0 см</output></label><input type="range" min="-6" max="6" value="0" step="1" id="ssvClear">
+<small>Нули сохраняют исходную настройку. Коррекции колеи, клиренса и сминаемости действуют на все выбранные комплектации и сохраняются только после сборки.</small></details>
           <fieldset class="quality-policy"><legend>Режим конвертации</legend>
             <label class="quality-choice"><input id="compatOption" type="radio" name="qualityPolicy" value="compatibility" checked><span><b>Совместимый (рекомендуемый)</b><small>Соберёт пригодные комплектации, даже если некоторые данные исходника отсутствуют.</small></span></label>
             <label class="quality-choice"><input id="strictOption" type="radio" name="qualityPolicy" value="strict"><span><b>Строгий (проверка исходника)</b><small>Без приближённых комплектаций. При неполном исходнике потребуется подтвердить другую обработку.</small></span></label>
@@ -89,6 +98,15 @@
             <p id="resultMeta" class="muted"></p>
             <p id="exportNotice" class="export-notice" role="status" hidden></p>
             <details id="exportFailures" class="rejected-list" hidden open><summary>Не вошли в пакет</summary><ul></ul></details>
+<section class="ssv" id="ssvPanel" hidden aria-label="Инспектор готовой модели"><div class="section-head"><div class="step"><span>3D</span> Осмотр перед экспортом</div><span class="tag">локально</span></div>
+<button type="button" class="button outline" id="ssvOpen">Открыть готовую машину в 3D</button>
+<div id="ssvBody" hidden><label>Комплектация <select id="ssvVariant" aria-label="Комплектация для осмотра"></select></label>
+<div class="ssv-stage"><canvas id="ssvCanvas" aria-label="Трёхмерная модель автомобиля, поворот пальцем"></canvas><div class="ssv-views" aria-label="Ракурс"><button type="button" id="ssvViewiso">¾</button><button type="button" id="ssvViewfront">Перед</button><button type="button" id="ssvViewside">Бок</button><button type="button" id="ssvViewback">Зад</button></div></div>
+<p class="ssv-meta" id="ssvMeta"></p><p class="ssv-meta" id="ssvStats"></p>
+<div class="ssv-toggles"><label><input id="ssvFront" type="checkbox"> Фары</label><label><input id="ssvBrake" type="checkbox"> Тормоз</label><label><input id="ssvGlass" type="checkbox"> Все стёкла</label><label><input id="ssvFloor" type="checkbox" checked> Пол Y = 0</label><label><input id="ssvShadow" type="checkbox"> Теневой меш</label></div>
+<details><summary>Назначить поверхность вручную</summary><p class="ssv-meta">Коснись поверхности на модели. Назначение относится к выбранной исходной детали и материалу, не к экранному пикселю. Проверяй сторону и ракурс. Скрытие исключает эту геометрию из нового пакета.</p>
+<output id="ssvPicked"></output><div class="ssv-row"><select id="ssvRole" disabled aria-label="Назначение детали"><option value="auto">Авто / сброс</option><option value="FL">Фара левая</option><option value="FR">Фара правая</option><option value="RL">Стоп левый</option><option value="RR">Стоп правый</option><option value="glass">Стекло (0.4.4)</option><option value="body">Кузов</option><option value="hide">Скрыть геометрию</option></select><button type="button" id="ssvMark" disabled class="button outline">Назначить</button></div><button type="button" class="button outline" id="ssvUndo">Сбросить назначения этой комплектации</button></details>
+</div><p id="ssvStatus" aria-live="polite"></p><button class="button primary" type="button" id="ssvApply" hidden>Пересобрать с правками</button></section>
             <a id="download" class="button primary download" download>Скачать SSPF <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
             <div id="reportOverview" class="report"></div>
             <a id="reportDownload" class="button outline report-download" download>Скачать отчёт JSON</a>

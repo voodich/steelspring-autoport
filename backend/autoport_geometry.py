@@ -172,7 +172,7 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             from autoport_flex_transform import choose_flex_matrix,mount_matrix
             ps=[src[x][:,:3] for x in dict.fromkeys(v.get('POSITION') for v in vv.values()) if x in src]
             if ps:
-                before=M;M,fixed=choose_flex_matrix(ps[0] if len(ps)==1 else np.vstack(ps),M,flex_references[name],mount_matrix(basis,explicit_mounts.get(name)))
+                before=M;M,fixed=choose_flex_matrix(ps[0] if len(ps)==1 else np.vstack(ps),M,flex_references[name],mount_matrix(basis,explicit_mounts.get(name),M))
                 if fixed:
                     corrections.append({'mesh':name,'display_offset_m':before[:3,3].tolist(),'rest_offset_m':M[:3,3].tolist(),'selected_pose':fixed,'witness_nodes':len(flex_references[name])})
                     notes.add('Named flexbody display translation corrected using literal source JBeam group: '+name)

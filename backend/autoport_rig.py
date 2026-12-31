@@ -16,28 +16,7 @@ def scalar(v,var,default=0):
         if m and m[1] in var:return var[m[1]]+float(m[3])*(1 if m[2]=='+' else -1)
     return default
 
-def part_offsets(parts,config,var):
-    edges=defaultdict(list);children=set()
-    selection=config.get('parts',{})
-    selection=selection if isinstance(selection,dict) else {}
-    for name,p in parts.items():
-        for key in ('slots','slots2'):
-            for r in table(p.get(key)):
-                slot=r.get('type',r.get('name',r.get('slotType')))
-                child=selection.get(slot,r.get('default'))
-                if not isinstance(child,str) or child not in parts or child==name:continue
-                q=r.get('nodeOffset',{})
-                off=np.array([scalar(q.get(a),var,0) for a in ('x','y','z')]) if isinstance(q,dict) else np.zeros(3)
-                edges[name].append((child,off));children.add(child)
-    out={}
-    def visit(name,off,depth=0):
-        if name in out or depth>64:return
-        out[name]=off
-        for child,local in edges.get(name,[]):visit(child,off+local,depth+1)
-    for n in list(parts):
-        if n not in children:visit(n,np.zeros(3))
-    for n in parts:visit(n,np.zeros(3))
-    return out
+from autoport_wheel_frame import part_frames,apply_node_frame
 
 def samples(p,limit=35000):
     a=np.asarray(p,dtype=float)
@@ -67,10 +46,10 @@ def reduce_points(points,target):
     return np.array(picked,dtype=int)
 
 def read_source(parts,config,scale,offset,source_axes,warnings):
-    var=variables(parts,config);offsets=part_offsets(parts,config,var)
+    var=variables(parts,config);frames=part_frames(parts,config)
     byid={};links=[];bad=0;dup=0
     for part,obj in parts.items():
-        off=offsets.get(part,np.zeros(3))
+        frame=frames.get(part,{})
         for r in table(obj.get('nodes')):
             ident=r.get('id');xyz=[num(r.get(k),var) for k in ('posX','posY','posZ')]
             if not isinstance(ident,str) or not ident or any(q is None for q in xyz):
@@ -78,7 +57,7 @@ def read_source(parts,config,scale,offset,source_axes,warnings):
             if len(byid)>=20000:raise ValueError('Selected static node budget exceeds 20k')
             p=np.array(xyz)
             # BeamNG slot offset x is mirrored on the two vehicle sides.
-            p+=np.array([off[0]*(-1 if p[0]<0 else 1),off[1],off[2]])
+            p=apply_node_frame(p,frame,r,var)
             if source_axes=='beamng':p=np.array([-p[0],p[2],p[1]])
             p=p*scale+offset
             mass=num(r.get('nodeWeight'),var)
@@ -104,10 +83,21 @@ def panel_kind(s):
     if 'fender' in s or 'wing' in s:return 'fender'
     return None
 
-def panel_groups(rec):
+def semantic_panel_roles(parts):
+    # Source-authored slot/name is useful on mods where part IDs and all mesh IDs
+    # are opaque. Do not assign arbitrary geometry by position or by all child slots.
+    result={}
+    for part,obj in parts.items():
+        labels=[obj.get('slotType'),(obj.get('information') or {}).get('name') if isinstance(obj.get('information'),dict) else None]
+        roles={panel_kind(str(x)) for x in labels if isinstance(x,str)}-{None}
+        if len(roles)==1 and not panel_kind(part) and not any(k in part.lower() for k in ('doorpanel','handle','trim','glass','hinge','latch','mirror','body','frame','gasket','liner','window','lock','badge','skin','molding','cover')):
+            result[part]=roles.pop()
+    return result
+
+def panel_groups(rec,semantic=None):
     out={};mapping={};owners=defaultdict(list)
     for m in rec:
-        owner_kind=panel_kind(m['part']);mesh_kind=panel_kind(m['name'])
+        owner_kind=panel_kind(m['part']) or (semantic or {}).get(m['part']);mesh_kind=panel_kind(m['name'])
         kind=owner_kind or mesh_kind
         if not kind or max(m['extents'])<.32 or len(m['pos'])<10:continue
         # A symmetric multi-door/fender owner is split by actual visible side.
@@ -264,7 +254,34 @@ def source_mass_or_estimate(literal,generated_mass,fuel_mass,geometry_mass,warni
     warnings.append('Mass estimated; incomplete/implausible literal node weights')
     return geometry_mass,'estimated from normalized dimensions'
 
-def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regularization=.5,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None):
+"""User-selected mobile damage calibration. Applies only to structure, never closures, hubs or safety-cell internals."""
+def apply_crush_profile(rig,profile="source"):
+    if not isinstance(profile,str) or profile not in ("source","hard","realistic","soft"):
+        raise ValueError("Invalid crush_profile: expected source, hard, realistic or soft")
+    if profile=="source":return None
+    # Our reduction may join several source links or add connectivity braces. Set normalized strain,
+    # not a misleading BeamNG-2000-Hz force multiplier. Yield of closures and wheel mounts is untouched.
+    end,side={"hard":(1.15,1.08),"realistic":(.55,.82),"soft":(.30,.64)}[profile]
+    nodes=rig["nodes"];beams=rig["beams"]
+    counts=rig["autoport_report"]["adaptation_counts"]
+    eligible=len(beams)-int(counts["panel_edges_and_mounts"])-int(counts["wheel_anchor_edges_added"])
+    if not 0<=eligible<=len(beams):raise ValueError("Invalid reduced chassis beam range")
+    changed=0
+    for b in beams[:eligible]:
+        a=nodes[b["a"]]["zone"];c=nodes[b["b"]]["zone"]
+        if max(a,c)>3 or a==c==0:continue
+        side_hit=a==3 or c==3
+        k=side if side_hit else end
+        if a==0 or c==0:k=.5*(1+k)   # transition into the reinforced passenger cell
+        old=b["yield"];new=max(.012,min(b["strength"]-.035,old*k))
+        if new!=old:b["yield"]=new;changed+=1
+    return {"profile":profile,"changed_structural_yields":changed,"body_beams":eligible,
+            "end_yield_scale":end,"sill_yield_scale":side,"type":"opt-in reduced-rig calibration, not measured crash safety",
+            "protected":["rigid passenger cell","closures","wheel anchors","spring/damping","break thresholds"]}
+
+
+
+def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regularization=.5,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None,collision_semantics=False):
     if source_axes not in ('beamng','normalized'):raise ValueError('Unsupported source axes')
     mass_regularization=num(mass_regularization)
     if mass_regularization is None or not 0<=mass_regularization<=1:raise ValueError('mass_regularization must be finite in [0,1]')
@@ -279,7 +296,7 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
     wheels=wheels_from_source(selected_parts,raw,var,geometry,lo,hi,warnings,config)
     front=np.mean([wheels[n]['center'][2] for n in ('FL','FR')]);rear=np.mean([wheels[n]['center'][2] for n in ('RL','RR')])
     wb=rear-front;za=front+wb*.18;zb=rear-wb*.18
-    groups,mesh_groups=panel_groups(rec)
+    groups,mesh_groups=panel_groups(rec,semantic_panel_roles(selected_parts) if collision_semantics else None)
     # Limit tiny/duplicate panel fragments and keep complete closures.
     group_keys=sorted(groups,key=lambda k:-sum(len(m['pos']) for m in groups[k]['meshes']))[:12]
     groups={k:groups[k] for k in group_keys};mesh_groups={k:v for k,v in mesh_groups.items() if v in groups}
@@ -514,4 +531,5 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
     report['adaptation_counts']={**audit,'source_body_edge_disposition':dict(source_edge_audit)}
     rig=dict(version=1,nodes=records,beams=beams,wheels=wdefs,node_names=names,part_groups=part_groups,bindGroups=part_groups,mesh_groups=mesh_groups,target_mass_kg=report['mass_kg'],source_axes='Y-up,-Z-forward,meters',autoport_report=report)
     pack_powertrain(profile)
+    rig['_source_index']=source_map
     return rig,profile,list(dict.fromkeys(warnings))
