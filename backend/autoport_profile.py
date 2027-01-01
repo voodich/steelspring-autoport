@@ -85,12 +85,26 @@ def drive_graph(parts, all_outputs=False):
                 w=canonical_wheel(o.get('connectedWheel'))
                 if w:
                     connections[w]=n;output_nodes.setdefault(w,set()).add(n)
+    # Single-output shafts use port 1 unless a selected JBeam override remaps
+    # their output. Merely naming the parent does not transmit power to another
+    # port (notably differential assemblies left installed on a passive axle).
+    port_overrides={}
+    for part in parts.values():
+        for key,o in part.items():
+            if key in devices and isinstance(o,dict) and 'outputPortOverride' in o:
+                port_overrides[key]=o['outputPortOverride']
     def path(n):
         seen=set();route=[]
         while isinstance(n,str) and n in devices and n not in seen:
             seen.add(n);route.append(n);typ,parent,_=devices[n]
             if typ.lower() in ('combustionengine','electricmotor'):
                 return route
+            if isinstance(parent,str) and parent in devices and devices[parent][0].lower()=='shaft':
+                selected=port_overrides.get(parent,devices[parent][2].get('outputPortOverride',[1]))
+                index=devices[n][2].get('inputIndex',1)
+                if (not isinstance(selected,list) or len(selected)!=1 or
+                    type(selected[0]) is not int or type(index) is not int or index!=selected[0]):
+                    return []
             n=parent
         return []
     if all_outputs:
@@ -137,7 +151,7 @@ def selected_final_drive(parts, config, objects, var, gearbox):
     """
     dev,paths=drive_graph(parts,all_outputs=True)
     evidence={};valid=True
-    gb_raw=gearbox.get('finalDriveRatio');gb=num(gb_raw,var)
+    gb_raw=next((gearbox[k] for k in ('finalDriveRatio','finalDrive') if k in gearbox),None);gb=num(gb_raw,var)
     nominal=nominal_final_drive(config,{w[:2]:p for w,p in paths.items()},parts)
     for wheel,path in sorted(paths.items()):
         ratio=1.;stages=[];implicit=[];unresolved=[];proven_diff=False;object_ratio=False
@@ -148,18 +162,21 @@ def selected_final_drive(parts, config, objects, var, gearbox):
                 # Explicit torsion-reactor gearRatio can be a reaction torque
                 # multiplier, not a second speed ratio. Do not double-count.
                 continue
-            raw=props['gearRatio'] if 'gearRatio' in props else row.get('gearRatio')
+            keys=('gearRatio','finalDriveRatio','finalDrive') if kind=='differential' else ('gearRatio',)
+            key=next((k for k in keys if k in props),None)
+            rowkey=next((k for k in keys if k in row),None)
+            raw=props[key] if key else row.get(rowkey)
             if raw is None:
-                if 'gearRatio' in props or 'gearRatio' in row:unresolved.append(name)
+                if key or rowkey:unresolved.append(name)
                 elif kind=='differential':
                     if proven_diff:implicit.append(name)
                     else:unresolved.append(name)
                 continue
             q=num(raw,var)
             if q is None or not .05<=q<=20:unresolved.append(name);continue
-            ratio*=q;stages.append({'device':name,'ratio':q,'source':'selected JBeam object' if 'gearRatio' in props else 'powertrain row'})
+            ratio*=q;stages.append({'device':name,'ratio':q,'source':'selected JBeam object' if key else 'powertrain row'})
             proven_diff|=kind=='differential'
-            object_ratio|=kind=='differential' and 'gearRatio' in props
+            object_ratio|=kind=='differential' and key is not None
         # An explicit gearbox finalDriveRatio is used only when there is no
         # separate numeric differential stage; never count a duplicate pair.
         if not proven_diff and gb_raw is not None and gb is not None and .5<=gb<=20:
@@ -175,6 +192,71 @@ def selected_final_drive(parts, config, objects, var, gearbox):
     known=[q['ratio'] for q in evidence.values() if q['ratio'] is not None]
     equal=bool(known) and all(math.isclose(x,known[0],rel_tol=1e-6,abs_tol=1e-6) for x in known)
     return (known[0] if valid and equal and len(known)==len(paths) else None),evidence,('unequal driven-wheel ratios' if len(known)>1 and not equal else 'unresolved or missing driven-wheel reduction')
+
+
+def _source_gears(raw,var):
+    """Do not collapse an unresolved intermediate forward gear into its neighbour.
+    PWR1 stores forward, reverse separately and does not encode a neutral ratio.
+    """
+    if isinstance(raw,dict):
+        indexed={}
+        for key,x in raw.items():
+            label=str(key).strip().lower()
+            if label in ('r','reverse','-1'):i=-1
+            elif label in ('n','neutral','0'):i=0
+            elif re.fullmatch(r'(?:d|gear)?[1-9][0-9]?',label):i=int(re.search(r'[0-9]+',label)[0])
+            else:return None,None
+            if i in indexed:return None,None
+            indexed[i]=x
+        if (not indexed or any(val is None or (i<0 and val>=0) or (i==0 and val!=0) or (i>0 and val<=0) for i,x in indexed.items() for val in [num(x,var)]) or
+            sorted(i for i in indexed if i>0)!=list(range(1,max(indexed)+1))):return None,None
+        raw=[indexed.get(-1,0),indexed.get(0,0),*(indexed[i] for i in range(1,max(indexed)+1))]
+    if not isinstance(raw,list) or not raw:return None,None
+    vals=[num(x,var) for x in raw]
+    if any(v is None or abs(v)>20 or 0<abs(v)<.05 for v in vals):return None,None
+    forward=[v for v in vals if v>0];reverse=next((v for v in vals if v<0),None)
+    if not 1<=len(forward)<=12 or any(a<b for a,b in zip(forward,forward[1:])):return None,None
+    return forward,reverse
+
+
+def _shift_value(ctrl,box,keys):
+    for obj in (ctrl,box):
+        for k in keys:
+            if k in obj:return obj[k]
+    return None
+
+
+def _threshold_values(raw,count,var):
+    if not isinstance(raw,list):return [num(raw,var)]*count
+    vals=[num(v,var) for v in raw]
+    # Some configurations reuse a longer controller table from another selected
+    # gearbox. BeamNG tables with leading R/N/D1 placeholders must not shift
+    # the D2/D3 entries when trimming a longer source table to this gearbox.
+    if len(vals)>=count+2:vals=vals[2:]
+    elif len(vals)==count+1:vals=vals[1:]
+    return (vals+[None]*count)[:count]
+
+
+def _shift_schedule(p,ctrl,box,var,warnings,max_rpm=None):
+    idle,limit,count=p['idle_rpm'],p['redline_rpm'],len(p['forward'])
+    if max_rpm is not None and idle+500<=max_rpm<limit:limit=max_rpm
+    floor=idle+300;safe_max=limit-180 # engine positive torque taper starts here
+    target=clip(.88*limit,floor,safe_max)
+    raw=_shift_value(ctrl,box,('highShiftUpRPM','shiftUpRPM'))
+    table=_threshold_values(raw,count,var)
+    # PWR1 has a single upshift threshold: conservative projection of the
+    # usable per-forward-gear thresholds (the top gear cannot upshift).
+    valid=[v for v in table[:max(1,count-1)] if v is not None and v>=floor]
+    requested=min(valid) if valid else None
+    if requested is None or requested>=limit:up=target
+    else:up=min(requested,safe_max)
+    if requested is None or up!=requested or len(set(valid))>1:
+        warnings.append('Gearbox upshift: selected '+str(requested)+'; runtime '+str(up)+' rpm (literal per-gear minimum if needed; 88% fallback for absent/unreachable threshold; before the 180 rpm torque taper)')
+    p['upshift_rpm']=up
+    raw_down=_shift_value(ctrl,box,('highShiftDownRPM','shiftDownRPM'))
+    down=_threshold_values(raw_down,count,var)
+    p['downshift_rpm']=[0.]+[clip(v if v is not None and v>=0 else limit*.45,0,up-1) for v in down[1:]]
+    p['shift_strategy']={'selected_up_rpm':requested,'runtime_up_rpm':up,'torque_taper_start_rpm':safe_max,'fallback_down_rpm':min(limit*.45,up-1)}
 
 
 def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
@@ -200,7 +282,7 @@ def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
     motor=objects.get(motors[0],{}) if motors else objects.get('mainEngine',{})
     gear_names=[n for n in chosen_route if 'gearbox' in dev[n][0].lower()]
     if not gear_names:gear_names=[n for n,d in dev.items() if 'gearbox' in d[0].lower()]
-    gearbox=objects.get(gear_names[0],{}) if gear_names else objects.get('gearbox',{})
+    gearbox={**dev[gear_names[0]][2],**objects.get(gear_names[0],{})} if gear_names else objects.get('gearbox',{})
     diffs=[n for n in chosen_route if 'differential' in dev[n][0].lower()]
     differential=objects.get(diffs[0],{}) if diffs else {}
     p={};rpm=value(motor,'idleRPM',var)
@@ -210,8 +292,6 @@ def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
     else:
         p['idle_rpm']=850;p['redline_rpm']=6500;warnings.append('Idle/redline estimated; no usable literal engine RPM limits')
     ctrl=objects.get('vehicleController',{})
-    up=value(ctrl,'highShiftUpRPM',var,value(gearbox,'highShiftUpRPM',var,p['redline_rpm']*.94))
-    p['upshift_rpm']=clip(up,p['idle_rpm']+300,p['redline_rpm'])
     curve={}
     for row in motor.get('torque',[]) if isinstance(motor.get('torque'),list) else []:
         if not isinstance(row,list) or len(row)<2:continue
@@ -229,15 +309,16 @@ def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
         peak=clip(mass*.18,105,620);lim=p['redline_rpm']
         p['torque']=[(0,0),(p['idle_rpm'],peak*.48),(lim*.4,peak*.88),(lim*.68,peak),(lim,peak*.73)]
         p['torque']=sorted(dict(p['torque']).items());warnings.append('Engine torque estimated from reduced mass; source dynamic/absent torque unsupported')
-    ratios=gearbox.get('gearRatios',[])
-    r=[num(x,var) for x in ratios] if isinstance(ratios,list) else []
-    forward=[x for x in r if x is not None and .05<=x<=20]
-    reverse=next((x for x in r if x is not None and -20<=x<=-.05),None)
-    if 1<=len(forward)<=12 and all(a>=b for a,b in zip(forward,forward[1:])) and reverse is not None:
-        p['forward']=forward;p['reverse_ratio']=reverse;flags|=2
+    # Use the selected powertrain device, not an arbitrary unselected file.
+    ratios=gearbox.get('gearRatios')
+    forward,reverse=_source_gears(ratios,var)
+    if forward is not None:
+        p['forward']=forward;p['reverse_ratio']=reverse if reverse is not None else -3.2
+        if reverse is not None:flags|=2
+        else:warnings.append('Selected forward ratios preserved; reverse ratio missing, estimated -3.2')
     else:
-        p['forward']=[3.5,2.1,1.42,1.02,.78];p['reverse_ratio']=-3.2
-        warnings.append('Gearbox ratios estimated (dynamic, missing, CVT or unsupported ratio table)')
+        p['forward']=[3.5,2.1,1.42,1.02,.82,.68];p['reverse_ratio']=-3.2
+        warnings.append('Six-speed compatibility gearbox estimate: no complete supported forward ratio table (dynamic, missing, CVT or invalid); not a source gearbox')
     final,ratio_evidence,ratio_issue=selected_final_drive(parts,config,objects,var,gearbox)
     p['final_drive_paths']=ratio_evidence
     if final is not None:
@@ -248,22 +329,37 @@ def infer_profile(parts,config,mass,width,height,wheel_names,warnings):
         # axle ratios or incomplete paths in the single-ratio game format.
         previous=value(differential,'gearRatio',var,value(gearbox,'finalDriveRatio',var))
         nominal=nominal_final_drive(config,paths,parts)
-        if previous is not None and .5<=previous<=20:
+        # Older transaxles specify a unit front differential and place the
+        # author's intended final reduction directly on its upstream reaction
+        # device. Prefer this to the generic 3.7 *only as an explicit estimate*.
+        # Don't multiply reaction metadata into a non-unit differential or
+        # claim exact speed ratio when stock engine device behaviour is absent.
+        candidates=[]
+        for wheel,path in paths.items():
+            e=ratio_evidence.get(wheel,{})
+            if e.get('unresolved') or e.get('ratio') is None or ':' in wheel:break
+            candidate=e['ratio']
+            if abs(candidate-1)<1e-8:
+                if len(e['stages'])!=1:break
+                leaf=e['stages'][0]['device'];parent=dev[leaf][1]
+                if dev[leaf][0].lower()!='differential' or parent not in dev or dev[parent][0].lower()!='torsionreactor':break
+                candidate=num(objects.get(parent,{}).get('gearRatio',dev[parent][2].get('gearRatio')),var)
+                if candidate is None or not 1.01<=candidate<=20:break
+                e['reaction_ratio_hint']={'device':parent,'ratio':candidate}
+            candidates.append(candidate)
+        reaction_hint=(bool(candidates) and len(paths)==len(ratio_evidence)==len(candidates)
+                       and any('reaction_ratio_hint' in e for e in ratio_evidence.values())
+                       and all(math.isclose(v,candidates[0],rel_tol=1e-6) for v in candidates))
+        if reaction_hint and previous is None and nominal is None:
+            p['final_drive']=candidates[0];p['final_drive_provenance']='compatibility estimate from unit differential and selected upstream reaction-device gearRatio, not a verified speed ratio'
+        elif previous is not None and .5<=previous<=20:
             p['final_drive']=previous;p['final_drive_provenance']='compatibility single-ratio approximation: '+ratio_issue
         elif nominal is not None:
             p['final_drive']=nominal;p['final_drive_provenance']='nominal selected final-drive part code: '+ratio_issue
         else:
             p['final_drive']=3.7;p['final_drive_provenance']='estimated runtime fallback: '+ratio_issue
         warnings.append('Final drive not fully representable/proven: '+ratio_issue+'; using '+str(p['final_drive'])+' for compatibility only')
-    down=ctrl.get('highShiftDownRPM',gearbox.get('highShiftDownRPM'))
-    if isinstance(down,list):
-        dd=[num(x,var,0) for x in down]
-        if len(dd)==len(p['forward'])+2:dd=dd[2:]
-        elif len(dd)==len(p['forward'])+1:dd=dd[1:]
-        else:dd=dd[:len(p['forward'])]
-        p['downshift_rpm']=[clip(x,0,p['upshift_rpm']) for x in dd]+[p['idle_rpm']+350]*max(0,len(p['forward'])-len(dd))
-    else:p['downshift_rpm']=[0]+[clip(p['redline_rpm']*.40,0,p['upshift_rpm'])]*(len(p['forward'])-1)
-    p['downshift_rpm'][0]=0
+    _shift_schedule(p,ctrl,gearbox,var,warnings,value(motor,'maxRPM',var))
     duration=value(gearbox,'gearChangeTime',var,value(ctrl,'shiftTime',var))
     eff=value(gearbox,'shiftEfficiency',var)
     loss=value(gearbox,'torqueLossCoef',var)

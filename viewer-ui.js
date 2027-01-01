@@ -16,13 +16,13 @@ function options(){let v=controls(),o={};for(const [k,n] of Object.entries(v))if
  if(edits.size)o.viewer_edits=Object.fromEntries([...edits].filter(([,v])=>v.length));return o;}
 function apply(){if(!dirty||!request||!rebuild)return;const s=options();
  if(by('strictOption').checked&&(Object.keys(s).length)){say('Правки меняют исходные данные. Выбери совместимый режим и собери заново.');return}
- if((Object.values(s.viewer_edits||{}).flat().some(e=>e.role==='glass'))&&by('engineTarget').value!=='0.4.4'){say('Разрушаемые стеклянные зоны требуют формата SteelSpring 0.4.4. Выбери его перед пересборкой.');return}
+ if((Object.values(s.viewer_edits||{}).flat().some(e=>e.role==='glass'))&&!['0.4.4','0.4.7','0.4.8'].includes(by('engineTarget').value)){say('Разрушаемые стеклянные зоны требуют формата SteelSpring 0.4.4. Выбери его перед пересборкой.');return}
  rebuild();}
 function picked(t){let p=groups.find(g=>t>=g.first&&t<g.first+g.count);group=p||null;gl?.select(p?.first,p?p.first+p.count:undefined);
  field('Picked').textContent=p?p.name+' · '+p.material+' · '+p.count.toLocaleString('ru')+' тр.':t>=0?'Треугольник '+(t+1)+'. В пакете нет карты исходных деталей.':'Коснись видимой детали кузова.';
  field('Mark').disabled=!p;field('Role').disabled=!p;}
 function mark(){if(!group||sel<0)return;const cfg=report.supported[sel].id,role=field('Role').value;
- if(role==='glass'&&by('engineTarget').value!=='0.4.4'){say('Разрушаемое стекло требует формата игры 0.4.4.');return}
+ if(role==='glass'&&!['0.4.4','0.4.7','0.4.8'].includes(by('engineTarget').value)){say('Разрушаемое стекло требует формата игры 0.4.4.');return}
  let e=[...(edits.get(cfg)||[])].filter(x=>!(x.name===group.name&&x.part===group.part&&x.material===group.material));
  if(role!=='auto')e.push({name:group.name,part:group.part,material:group.material,role});
  if(e.length>128){say('Лимит: 128 ручных исправлений на комплектацию.');return}

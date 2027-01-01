@@ -374,7 +374,7 @@
     progress({stage:"init",message:"Запускаем обработчик в фоне. Первый запуск может занять время."});
     el.progress.scrollIntoView({block:"nearest",behavior:"instant"});
     try {
-      const worker = new Worker("./worker.js?v=6.1.2");
+      const worker = new Worker("./worker.js?v=6.1.3");
       activeWorker = worker;
       worker.onerror = event => {
         if (id !== generation) return;

@@ -198,6 +198,84 @@ def make_slot(src):
         scale=(_SIZE-1)/(span*1.05)
     return dict(lo=lo2,scale=scale,mask=mask,near=depthmin,far=depthmax,src={(m.name,m.part,m.material) for m,_,_,_ in src},owners={m.part for m,_,_,_ in src},materials=sorted({m.material for m,_,_,_ in src}),modes=sorted({r for *_,r in src}))
 
+def prop_domains(selected):
+    """Selected, data-only source light controls and optical flexbody groups.
+    Do not merge a shadowed JBeam definition, or use runtime scripts or flares."""
+    from autoport_profile import table
+    refs={row.get('id') for o in selected.values() if isinstance(o,dict) for row in table(o.get('nodes')) if isinstance(row.get('id'),str)}
+    active={};rear=set()
+    for part,obj in selected.items():
+        if not isinstance(obj,dict):continue
+        blocks=list(table(obj.get('flexbodies')))
+        owned={r.get('mesh') for r in blocks if isinstance(r.get('mesh'),str)}
+        for row in table(obj.get('props')):
+            fn=row.get('func');kind=row.get('mesh')
+            if not isinstance(fn,str) or not isinstance(kind,str) or kind.casefold()!='spotlight':continue
+            anchor=[row.get(k) for k in ('idRef:','idX:','idY:')]
+            if not all(isinstance(n,str) and n in refs for n in anchor) or len(set(anchor))!=3:continue
+            role=0 if fn.casefold() in _FRONT else 1 if fn.casefold() in _BRAKE else -1
+            if role<0 or family(part)!=role:continue
+            owned_role={m for m in owned if family(m)==role}
+            # Require physical left/right isolation, not two conceptual bulbs on one unknown part.
+            if role==0 and not re.search(r'(?:[_ .-](?:left|right|l|r)$|^(?:left|right)[_ .-])',part,re.I):continue
+            for m in owned_role:active[part,m]=role
+        # A true tail assembly can contain turn/reverse segments. Compatibility
+        # only; require author-authored paired, side-tagged *damage* groups.
+        sides={}
+        for row in blocks:
+            mesh=row.get('mesh');group=row.get('deformGroup')
+            if not (isinstance(mesh,str) and isinstance(group,str) and family(part)==family(mesh)==family(group)==1):continue
+            side=re.search(r'(?:^|[_ .-])(left|right|l|r)(?:$|[_ .-])',group,re.I)
+            other=re.search(r'(?:^|[_ .-])(left|right|l|r)(?:$|[_ .-])',mesh,re.I)
+            if side and other and side[1].lower()[0]==other[1].lower()[0]:sides[mesh]=side[1].lower()[0]
+        if set(sides.values())=={'l','r'}:rear.update((part,m) for m in sides)
+    return active,rear
+
+def optic_atlas(name):
+    s=_compact(name)
+    return any(t in s for t in ('optik','optic','optique','headlamp','headlight','taillamp','taillight','brakelight','brakelamp')) and not any(t in s for t in _BAD+('frame','housing','plastic','chrome','reflector','glass','damage','dmg','amber','turn','signal'))
+
+def prop_atlas_sources(meshes,pal,controls_by_material):
+    # A SPOTLIGHT proves the function but has no physical emissive surface.
+    # Transfer only the matching authored colour from the real UV lens/atlas
+    # onto its original assembly. Do not draw a fake disc or synthesize optics.
+    active,rear=getattr(pal,'prop_lamp_domains',({},set()));maps={}
+    if not active:return
+    for m in meshes:
+        key=(m.part,m.name);role=active.get(key)
+        inferred=False
+        if role is None and key in rear and 0 in active.values():
+            role=1;inferred=True
+        if role is None or m.wheel or not optic_atlas(m.material) or not optic(m,role) or m.material.casefold() in controls_by_material:continue
+        if getattr(m,'lamp_corner_uv',None) is None:continue
+        c=pal._resolve(m.material)
+        if c is None:continue
+        key2=(m.material,role)
+        if key2 not in maps:
+            maps[key2]=None
+            for st in _stages(c.mat):
+                ref=st.get('baseColorMap') or st.get('diffuseMap')
+                if not isinstance(ref,str):continue
+                img=pal.texture(ref,c.file.parent)
+                if img is None:continue
+                im=np.asarray(Image.fromarray(img).convert('RGB').resize((min(1024,img.shape[1]),min(1024,img.shape[0])),Image.Resampling.BOX),dtype='f4')/255.
+                r,g,b=im.transpose(2,0,1);mx=im.max(2);mn=im.min(2)
+                if role==0: # achromatic lit reflector; reject orange indicators/red cells
+                    mask=(mn>=.62*mx)&(mn>.13)
+                    strength=mn
+                else: # red only, never white reverse or amber turn sections
+                    mask=(r>.18)&(g<r*.36)&(b<r*.68)&((g-b)<.14*r)
+                    strength=r
+                t=np.where(mask,np.clip((strength-.1)/.70,0,1)*255.,0).astype('u1')
+                if np.any(t>=12):maps[key2]=[t];break
+        field=maps[key2]
+        if field is None:continue
+        q=m.P[m.I];end=np.all(q[:,:,2]*(1 if role else -1)>0,1)
+        for side in range(2):
+            ix=np.flatnonzero(end & np.all(q[:,:,0]*(1 if side else -1)>.035,1));i=2*role+side
+            if not len(ix):continue
+            yield i,(m,ix,field,'compat: red lens of selected paired taillight; brake role inferred, no selected brake prop' if inferred else 'compat: selected source SPOTLIGHT + physical lens diffuse UV; emission pattern inferred')
+
 def prepare(meshes,selected,pal):
     from autoport_profile import table
     # Some models mount the tail-lamp strip in a fascia named only 'fascia'.
@@ -228,6 +306,10 @@ def prepare(meshes,selected,pal):
         for side in range(2):
             idx=np.flatnonzero(end & np.all(emit[:,:,0]*(1 if side else -1)>.035,1))
             if len(idx):s[axle*2+side].append((m,idx,maps,kind))
+    if getattr(pal,'prop_lamp_domains',None):
+        empty={idx for idx,x in enumerate(s) if not x}
+        for idx,row in prop_atlas_sources(meshes,pal,c):
+            if idx in empty:s[idx].append(row)
     out=[make_slot(a) if a else None for a in s]
     for v in out[2:]:
         if v is not None:v['source_rear_covers']=covers

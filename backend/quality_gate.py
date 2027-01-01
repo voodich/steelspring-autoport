@@ -12,6 +12,8 @@ def issues(r,chunks):
         if collision.get('visual_fallback_owners') or any(not item.get('source_edge') for item in collision.get('added_braces',[])):
             add('collision_fit','Часть контактной поверхности или диагоналей восстановлена приближённо',{'mesh_owners':collision.get('visual_fallback_owners',[])[:20],'added_diagonals':collision.get('added_braces',[])[:12]})
     sel=r.get('selection') or {}
+    if sel.get('unsupported_thrusters'):
+        add('unsupported_thrusters','Тяга ускорителей и управление ими не воспроизводятся в игре; совместимый экспорт переносит машину без этой механики.',sel['unsupported_thrusters'])
     # Report the actual exported axle even when a missing dependency has a plausible model name.
     missing_drive=[x for x in sel.get('missing_parts',[]) if isinstance(x,str) and any(t in x.lower() for t in ('driveshaft','drive_shaft','propeller_shaft','propshaft','halfshaft','differential','transfercase','transfer_case','cardan'))]
     if missing_drive:
@@ -22,6 +24,7 @@ def issues(r,chunks):
     for key,title in [('missing_parts','В ZIP нет выбранной детали JBeam'),('missing_flex_meshes','В ZIP нет выбранного меша кузова'),('jbeam_errors','Не прочитан исходный JBeam')]:
         if sel.get(key):add(key,title,sel[key][:12])
     rig=(r.get('rig') or {}).get('source_fit_metadata') or {}
+    if rig.get('hood_contact_sites'):add('hood_contact_samples','Дополнительные датчики контактов капота и диагонали — оценочная адаптация исходных поверхностей (требуется COLL v2 в 0.4.8)',rig['hood_contact_sites'])
     if rig.get("crush_profile"):add("crush_profile","Сминаемость кузова изменена вручную",rig["crush_profile"]["profile"])
     if rig.get('manual_wheel_offsets_m'):add('wheel_adjustment','Ручная настройка колёс (не исходные размеры)',rig['manual_wheel_offsets_m'])
     if r.get('viewer_edits_applied'):add('viewer_edits','Ручная разметка поверхностей',r['viewer_edits_applied'][:10])
@@ -33,6 +36,8 @@ def issues(r,chunks):
     if set(hubs)!=wheels or any('literal source hub' not in str(v) for v in hubs.values()):add('wheel_hubs','Не подтверждены четыре точки крепления колёс',hubs)
     if b'WHEL' not in chunks or not wheel.get('source_meshes') or wheel.get('procedural_tire',True):add('wheel_mesh','Нет полной исходной модели колеса с шиной')
     lamp=r.get('lamps') or {};omitted=lamp.get('omitted_glowmap_domains',[])
+    if lamp.get('prop_optics'):
+        add('lamp_prop_optics','Оптика задана источниками света без карты свечения. Совместимый режим приближённо привязывает свет к цветным участкам настоящих плафонов; строгий не выдаёт это за оригинал.',lamp['prop_optics'])
     missing_on=sorted({x['on_material'] for x in omitted if not x.get('on_material_available')})
     if lamp.get('projected_sources'):add('lamp_projection','Свет перенесён с реальных полигонов на видимые плафоны; рисунок растеризован, для стоп-сигналов используется покрытие треугольников',lamp['projected_sources'])
     if omitted:add('lamp_uv_unsupported','Некоторые исходные световые узоры нельзя перенести без UV-атласа или отсутствующей текстуры',[(x['material'],x.get('omission_reason')) for x in omitted])
@@ -83,7 +88,7 @@ def dependency_report(r):
         external=model.casefold()!=vehicle
         archive_hint=model+'.zip' if folder.lower().startswith('vehicles/') and external else None
         hints.append({'required_folder':folder,'local_archive_hint':archive_hint,'note':'Проверь свой ZIP с этим точным путём; имя архива только подсказка.' if archive_hint else 'Проверь наличие исходных файлов по этому пути.','references':sorted(refs)})
-    return {'missing_selected_parts':sel.get('missing_parts',[]),'missing_flex_meshes':sel.get('missing_flex_meshes',[]),
+    return {'missing_selected_parts':sel.get('missing_parts',[]),'missing_flex_meshes':sel.get('missing_flex_meshes',[]),'unsupported_thrusters':sel.get('unsupported_thrusters',[]),
             'jbeam_errors':sel.get('jbeam_errors',[]),'missing_textures':missing,'missing_uv':mat.get('missing_uv',[]),
             'cooked_texture_aliases':mat.get('cooked_texture_aliases',[]),'local_archive_hints':hints,
             'powertrain_source_flags':(r.get('powertrain') or {}).get('source_flags',0),

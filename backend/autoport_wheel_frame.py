@@ -209,3 +209,75 @@ def identify_tire_names(blocks,nominal):
         bins=np.floor((np.arctan2(skin[:,1],skin[:,2])+np.pi)*(16/(2*np.pi))).astype(int)%16
         if len(np.unique(bins))>=15:possible.add(name)
     return possible if len(possible)==1 else set()
+
+
+def missing_whole_wheel_set(config, missing):
+    """Require unresolved active front and rear rim AND tire parts.
+    Never overwrite a partially resolved source rim or an ambiguous export."""
+    chosen=config.get('parts',{})
+    if not isinstance(chosen,dict):return False
+    missing=set(missing);axes={'rim':set(),'tire':set()}
+    for slot,part in chosen.items():
+        if not isinstance(slot,str) or not isinstance(part,str) or part not in missing:continue
+        m=re.fullmatch(r'(wheel|tire)_([FR])(?:_[a-z0-9.]+)*',slot,re.I)
+        if m:axes['rim' if m[1].lower()=='wheel' else 'tire'].add(m[2].upper())
+    return axes['rim']==axes['tire']=={'F','R'}
+
+
+def compatibility_wheel(rig,config,notes):
+    """Normalized visual-only complete wheel. Never change physics or present
+    the generic rim as the missing stock rim. SSPK shares one rim shape."""
+    import math,re,struct
+    import numpy as np
+    from autoport import procedural_tire_mesh
+    from autoport_profile import named_tire_dimensions
+    wheels=rig.get('wheels',[])
+    if len(wheels)!=4:return None,None
+    sizes=named_tire_dimensions(config);frac=[]
+    for ax in ('F','R'):
+        if ax not in sizes:continue
+        radius,width,part=sizes[ax]
+        m=re.fullmatch(r'tire_[FR]_\d+_\d+_(\d+)(?:_[a-z0-9_]+)?',part,re.I)
+        if m and .4<=int(m[1])*.0127/radius<=.92:frac.append(int(m[1])*.0127/radius)
+    rim=float(np.median(frac)) if frac else .61
+    tire=procedural_tire_mesh(rim)
+    V=[np.column_stack((tire.P,tire.N,tire.C)).astype('f4')];I=[tire.I.astype('u4').reshape(-1)];n=len(tire.P)
+    # Revolved barrel, flanged rim and recessed hub. Positive x faces outward.
+    def sweep(profile,color,N=48):
+        nonlocal n
+        for (xa,ra),(xb,rb) in zip(profile,profile[1:]):
+            norm=math.hypot(rb-ra,xb-xa)
+            if norm<1e-8:continue
+            base=n;a=np.arange(N)*math.tau/N;cy=np.cos(a);sz=np.sin(a);ring=[]
+            for x,r in ((xa,ra),(xb,rb)):
+                ring.extend(zip(np.full(N,x),r*cy,r*sz,np.full(N,-(rb-ra)/norm),(xb-xa)*cy/norm,(xb-xa)*sz/norm,*[np.full(N,c) for c in color]))
+            V.append(np.asarray(ring,'f4'));n+=2*N
+            ids=[]
+            for j in range(N):
+                k=(j+1)%N;ids.extend((base+j,base+k,base+N+j,base+k,base+N+k,base+N+j))
+            I.append(np.array(ids,'u4'))
+    sweep([(-.45,rim*.92),(-.43,rim*1.012),(.435,rim*1.012),(.455,rim*.97),(.43,rim*.90),(-.45,rim*.90),(-.45,rim*.92)],(.34,.36,.38))
+    sweep([(-.18,.012),(-.18,rim*.30),(.38,rim*.30),(.408,rim*.255),(.408,.001)],(.31,.33,.36))
+    # Eight chunky radial spokes join the cap to the barrel; not OEM replicas.
+    for j in range(8):
+        a=j*math.tau/8
+        def spoke(x1,x2):
+            return np.array([[x*1.,r*math.cos(a+d),r*math.sin(a+d)] for x,r,d in ((x1,rim*.25,-.23),(x1,rim*.25,.23),(x2,rim*.945,.10),(x2,rim*.945,-.10))],dtype='f4')
+        b=spoke(.15,.20);t=spoke(.375,.413);ps=np.vstack((b,t))
+        for face in ((4,7,6,5),(0,1,2,3),(0,4,5,1),(1,5,6,2),(2,6,7,3),(3,7,4,0)):
+            p=ps[list(face)]
+            normal=np.cross(p[1]-p[0],p[2]-p[0]);l=np.linalg.norm(normal)
+            if l==0:continue
+            norm=normal/l
+            if np.dot(norm,p.mean(0)-ps.mean(0))<0:p=p[[0,3,2,1]];norm=-norm
+            V.append(np.column_stack((p,np.tile(norm,(4,1)),np.tile([.37,.39,.42],(4,1)))).astype('f4'))
+            I.append(np.array([n,n+1,n+2,n,n+2,n+3],'u4'));n+=4
+    v=np.ascontiguousarray(np.vstack(V),dtype='<f4');i=np.ascontiguousarray(np.concatenate(I),dtype='<u4')
+    assert i.max()<len(v) and np.isfinite(v).all()
+    notes.add('Source wheel geometry unavailable: complete generic procedural rim and tire included for all four wheels in compatibility only; individual axle proportions follow physical tire sizes, rim style not verified')
+    rep=dict(source_side=None,source_meshes=[],source_wheel_candidates={},vertices=len(v),triangles=len(i)//3,procedural_tire=True,procedural_rim=True,assembled_center_available=False,
+             nominal_size_ids={ax:sz[2] for ax,sz in sizes.items()},shared_rim_fraction=rim,
+             runtime_visual_layout='procedural complete four-wheel fallback (one normalized neutral rim+tire template, per-wheel physical radius/width); no original wheel geometry verified')
+    return struct.pack('<4sIII',b'WHEL',1,len(v),len(i))+v.tobytes()+i.tobytes(),rep
+
+

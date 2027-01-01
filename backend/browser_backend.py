@@ -68,7 +68,7 @@ def validate_options(options):
     allow_partial_exact=options.get('allow_partial_exact',False)
     if type(allow_partial_exact) is not bool or (allow_partial_exact and policy!='strict'):raise ValueError('Partial exact export requires explicit strict policy')
     target=options.get('engine_target','0.4.4')
-    if target not in ('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4'):raise ValueError('Unknown engine target')
+    if target not in ('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4','0.4.7','0.4.8'):raise ValueError('Unknown engine target')
     reference=options.get('reference_mass_kg')
     if reference is not None and (type(reference) not in (int,float) or not math.isfinite(reference) or not 520<=reference<=8500):raise ValueError('Reference mass must be 520..8500 kg')
     return vehicle,wanted,budget,include,mass,policy,target,reference
@@ -139,7 +139,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
           'input':info,'warnings':['Physics is source-derived node/beam/slot reduction and numeric driveline; not a 1:1 BeamNG solver.',
           'Paint normals and topology retained; colors are baked from available local materials, not full source PBR. The game provides lighting/shadows.',
           'Unavailable base-game assets, nonliteral JBeam expressions, scripts/controllers, unsupported chassis layouts and missing audio are reported, never executed or fetched.'],
-          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.1.2','crush_profile':(options or {}).get('crush_profile','source'),'manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
+          'source_audio_requested':include,'triangle_target':budget,'partial':False,'quality_policy':policy,'allow_partial_exact':allow_partial_exact,'engine_target':target,'converter_build':'Pages 6.1.3','crush_profile':(options or {}).get('crush_profile','source'),'manual_reference_mass_kg':reference,'manual_reference_config':selected[0]['id'] if reference is not None else None}
         fingerprints={};parts=[];calibration_delta=None;total=fm.HEADER.size+fm.CHUNK.size+len(family.encode('utf-8'))
         progress(callback,'scan',f"Найдено {len(available)} комплектаций; выбранных {len(selected)}",12,configCount=len(selected))
         # One converter at a time; per-variant output staged locally, not retained as Python objects.
@@ -156,7 +156,7 @@ def convert(source,out_dir,options=None,callback=None,dependencies=()):
                         elif calibration_delta is None:raise ValueError('Reference configuration could not be reduced; no weight guessed for remaining presets')
                         else:calibration={'mass_calibration_delta':calibration_delta,'mass_reference_source':'static JBeam mass delta from user reference '+selected[0]['id']}
                     calibration.update(viewer_edits=viewer_changes.get(cfg,[]),track_delta_m=(options or {}).get("track_delta_m",0),clearance_delta_m=(options or {}).get("clearance_delta_m",0))
-                    blob,r=ap.convert(root,crush_profile=(options or {}).get('crush_profile','source'),vehicle=cat['vehicle'],config=config_arg,triangle_budget=budget,include_audio=include,mass_regularization=mass,lamp_uv=(target!='0.4.0'),collision_044=(target=='0.4.4'),glass_zones=(target=='0.4.4'),shadow_proxy=(target=='0.4.4'),**calibration)
+                    blob,r=ap.convert(root,hood_probes_048=(target=='0.4.8'),compat_prop_optics=(policy=='compatibility' and target in ('0.4.4','0.4.7','0.4.8')),compat_wheel_mesh=(policy=='compatibility' and target in ('0.4.4','0.4.7','0.4.8')),crush_profile=(options or {}).get('crush_profile','source'),vehicle=cat['vehicle'],config=config_arg,triangle_budget=budget,include_audio=include,mass_regularization=mass,lamp_uv=(target!='0.4.0'),collision_044=(target in ('0.4.4','0.4.7','0.4.8')),glass_zones=(target in ('0.4.4','0.4.7','0.4.8')),shadow_proxy=(target in ('0.4.4','0.4.7','0.4.8')),**calibration)
                     if reference is not None and i==0:
                         calibration_delta=r['rig']['source_fit_metadata']['mass_calibration']['delta_kg']
                         report['manual_reference_delta_kg']=calibration_delta
@@ -250,7 +250,7 @@ def main():
     parser=argparse.ArgumentParser(description='SteelSpring browser-snapshot offline data converter')
     parser.add_argument('source',type=Path);parser.add_argument('--list',action='store_true')
     parser.add_argument('--out',type=Path);parser.add_argument('--vehicle');parser.add_argument('--config',action='append')
-    parser.add_argument('--triangle-budget',type=int,default=150000);parser.add_argument('--compatibility',action='store_true');parser.add_argument('--include-audio',action='store_true');parser.add_argument('--engine-target',choices=('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4'),default='0.4.4')
+    parser.add_argument('--triangle-budget',type=int,default=150000);parser.add_argument('--compatibility',action='store_true');parser.add_argument('--include-audio',action='store_true');parser.add_argument('--engine-target',choices=('0.4.0','0.4.1','0.4.2','0.4.3','0.4.4','0.4.7','0.4.8'),default='0.4.4')
     parser.add_argument('--crush-profile',choices=('source','hard','realistic','soft'),default='source')
     args=parser.parse_args()
     if args.list:

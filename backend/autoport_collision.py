@@ -143,14 +143,26 @@ def cross_brace(rig,raw_links):
     rig['beams'].append({**template,'a':a,'b':b});edge.add((a,b));added.append(dict(group=name,a=a,b=b,source_edge=(a,b) in src))
  return added
 
-def pack(carb,model):
+def pack(carb,model,overhead=()):
  verts,faces,flags=model
- head=struct.pack('<4I',1,len(verts),len(faces),len(flags))+hashlib.sha256(carb).digest()
- return head+b''.join(struct.pack('<3fI',*p,n) for p,n in verts)+np.array(faces,'<u4').tobytes()+np.array(flags,'<u4').tobytes()
+ overhead=sorted(overhead)
+ if len(overhead)>36 or len(overhead)!=len(set(overhead)) or not set(overhead)<=set(flags):raise ValueError('Invalid COLL overhead probes')
+ suffix=(struct.pack('<I',len(overhead))+np.array(overhead,'<u4').tobytes()) if overhead else b''
+ head=struct.pack('<4I',2 if overhead else 1,len(verts),len(faces),len(flags))+hashlib.sha256(carb).digest()
+ return head+b''.join(struct.pack('<3fI',*p,n) for p,n in verts)+np.array(faces,'<u4').tobytes()+np.array(flags,'<u4').tobytes()+suffix
 
 def validate(carb,b):
  if len(b)<48:raise ValueError('Short COLL')
  ver,v,t,n=struct.unpack_from('<4I',b)
- if ver!=1 or not 1<=v<=8192 or not 1<=t<=8192 or not 1<=n<=512 or len(b)!=48+16*v+12*t+4*n or hashlib.sha256(carb).digest()!=b[16:48]:raise ValueError('Invalid COLL metadata')
+ end=48+16*v+12*t+4*n
+ if ver==2:
+  if len(b)<end+4:raise ValueError('Truncated COLL overhead probes')
+  count=struct.unpack_from('<I',b,end)[0]
+  if not 1<=count<=min(36,n) or len(b)!=end+4+4*count:raise ValueError('Invalid COLL overhead count')
+ elif ver!=1 or len(b)!=end:raise ValueError('Invalid COLL version/length')
+ if not 1<=v<=8192 or not 1<=t<=8192 or not 1<=n<=512 or hashlib.sha256(carb).digest()!=b[16:48]:raise ValueError('Invalid COLL metadata')
  N=struct.unpack_from('<I',carb,8)[0];xyz=np.ndarray((v,4),'<f4',buffer=b,offset=48)[:,:3];nodes=np.ndarray((v,4),'<u4',buffer=b,offset=48)[:,3];idx=np.frombuffer(b,dtype='<u4',count=3*t,offset=48+16*v);ex=np.frombuffer(b,dtype='<u4',count=n,offset=48+16*v+12*t)
  if not np.isfinite(xyz).all() or nodes.max()>=N or idx.max()>=v or ex.max()>=N or np.any(ex[1:]<=ex[:-1]):raise ValueError('Invalid COLL nodes/faces')
+ if ver==2:
+  probes=np.frombuffer(b,dtype='<u4',offset=end+4,count=count)
+  if np.any(probes[1:]<=probes[:-1]) or not set(probes)<=set(ex):raise ValueError('Invalid COLL overhead IDs')

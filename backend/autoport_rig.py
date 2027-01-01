@@ -185,6 +185,69 @@ def literal_wheel_centers(parts,config,raw,var=None):
     return out
 
 
+def missing_axle_mounts(parts,config,var):
+    """Partial axes of absent stock wheel slots. Never claim an exact spindle
+    or track: x is relative to the missing stock wheel's two local hub nodes.
+    Restrict to simple frames and conventional paired wheel slots only.
+    """
+    active=config.get('parts',{})
+    if not isinstance(active,dict):return {}
+    frames=part_frames(parts,config);planes=defaultdict(set)
+    for part,obj in parts.items():
+        for section in ('slots2','slots'):
+            for r in table(obj.get(section)):
+                slot=r.get('name',r.get('type',r.get('slotType')))
+                match=re.fullmatch(r'wheel_([FR])(?:_[0-9]+)?',slot or '',re.I) if isinstance(slot,str) else None
+                if not match:continue
+                child=active.get(slot,r.get('default'))
+                if not isinstance(child,str) or not child or child in parts:continue
+                frame={**frames.get(part,{}),**{k:v for k,v in r.items() if isinstance(k,str) and re.fullmatch(r'node(?:Rotate|Move|Offset)[0-9]?',k)}}
+                if set(frame)!={'nodeOffset'} or not isinstance(frame['nodeOffset'],dict):continue
+                off=frame['nodeOffset'];y=num(off.get('y'),var);z=num(off.get('z'),var)
+                if y is None or z is None:continue
+                planes[match[1].upper()].add((y,z))
+    return {ax:next(iter(ps)) for ax,ps in planes.items() if len(ps)==1}
+
+
+def estimated_arch_tracks(meshes,mount,offset,scale,nominal,width):
+    """Estimate tire lateral centres from both visible outer wheel-arch lips
+    only when OEM wheel JBeam is absent. Never label this an OEM hub or rim."""
+    shell=[]
+    for m in meshes:
+        key=str(m.get('name',''))+'_'+str(m.get('part',''))
+        if not re.search(r'(?:^|[_./-])(?:body|unibody|fender|quarter)(?:$|[_./-])',key,re.I):continue
+        p=np.asarray(m.get('positions',[]),dtype=float)
+        if p.ndim==2 and p.shape[1]==3 and len(p):shell.append(p)
+    if not shell:return {}
+    pts=np.vstack(shell);out={}
+    for ax,(z,y) in mount.items():
+        size=nominal.get(ax)
+        if not size:continue
+        radius,w,_=size;center_z=z*scale+offset[2];center_y=y*scale+offset[1]
+        r=np.hypot(pts[:,1]-center_y,pts[:,2]-center_z)
+        angles=np.degrees(np.arctan2(pts[:,1]-center_y,pts[:,2]-center_z))
+        pair={}
+        for side,sign in (('L',-1),('R',1)):
+            lateral=sign*(pts[:,0]-offset[0])
+            region=(lateral>width*.33)&(lateral<width*.52)&(r>radius*.63)&(r<radius*1.35)
+            lips=[]
+            for a in range(24,157,12):
+                take=region&(np.abs(angles-a)<7)
+                if np.any(take):
+                    edge=float(r[take].min())
+                    lip=float(np.max(lateral[take&(r<=edge+.009)]))
+                    lips.append((a,lip))
+            if len(lips)<6 or lips[-1][0]-lips[0][0]<90:continue
+            val=np.array([v for _,v in lips])
+            if np.quantile(val,.85)-np.quantile(val,.15)>.09:continue
+            halftrack=float(np.median(val))-w*.5
+            if width*.29<halftrack<width*.49:pair[side]=halftrack
+        if len(pair)==2 and abs(pair['L']-pair['R'])<=.06:
+            # Preserve authored body asymmetry; no unverified toe or offset.
+            for side,sign in (('L',-1),('R',1)):out[ax+side]=offset[0]+sign*pair[side]
+    return out
+
+
 def wheels_from_source(parts,raw,var,geometry,lo,hi,warnings,config=None):
     wraw,opts,hub_rows=_wheel_rows(parts,var)
     # Assembled geometry remains fallback if no credible literal hub is present.
@@ -199,6 +262,13 @@ def wheels_from_source(parts,raw,var,geometry,lo,hi,warnings,config=None):
             if q.shape==(3,) and np.isfinite(q).all():specs[name]={'center':q,'radius':num(w.get('radius')),'width':num(w.get('width')),'provenance':'assembled geometry'}
     height=hi[1]-lo[1];width=hi[0]-lo[0];length=hi[2]-lo[2]
     est_radius=clip(height*.24,.24,.55)
+    mount=missing_axle_mounts(parts,config or {},var) if geometry.get('beamng_wheel_mounts') else {}
+    off=np.asarray(geometry.get('offset',[0,0,0]),dtype=float);scale=geometry.get('scale',1.0)
+    # Reject conflicting front/rear/y-up conventions; if one side has no
+    # physical wheel declaration there is no evidence for a paired axle.
+    if not (set(mount)=={'F','R'} and all(n in wraw for n in ('FL','FR','RL','RR')) and
+            length*.32<(mount['R'][0]-mount['F'][0])*scale<length*.92):mount={}
+    tracks=estimated_arch_tracks(geometry.get('meshes',[]),mount,off,scale,named_tire_dimensions(config or {}),width) if mount else {}
     for name in ('FL','FR','RL','RR'):
         r=wraw.get(name,{})
         opt={**r,**opts[name[0]]}
@@ -222,6 +292,15 @@ def wheels_from_source(parts,raw,var,geometry,lo,hi,warnings,config=None):
                 q={'center':pt,'radius':radius,'width':literal['width'] or wi,'provenance':'literal source hub/slot offset'}
         if not q:
             q={'center':np.array([(-1 if name[1]=='L' else 1)*width*.42,est_radius,lo[2]+length*.22 if name[0]=='F' else hi[2]-length*.22]),'radius':ra,'width':wi,'provenance':'estimated from bounds'}
+            if name[0] in mount:
+                lon,up=mount[name[0]];z=lon*scale+off[2];y=up*scale+off[1]
+                if lo[2]-.1<z<hi[2]+.1 and .08<y<1.6:
+                    q['center'][1:]=[y,z]
+                    q['provenance']='selected wheel mounting plane (longitudinal/height); lateral track estimated, stock spindle unavailable'
+                    if name in tracks:
+                        q['center'][0]=tracks[name]
+                        q['provenance']='selected wheel mounting plane (longitudinal/height); lateral track estimated from visible wheel-arch lips and nominal tire width'
+                    warnings.append(f'{name}: '+q['provenance'])
         radius=q.get('radius');radius=radius if radius is not None and .15<=radius<=1.2 else ra or est_radius
         wwidth=q.get('width');wwidth=wwidth if wwidth is not None and .07<=wwidth<=.8 else wi or clip(width*.13,.14,.40)
         c=q['center'].copy()
@@ -281,6 +360,57 @@ def apply_crush_profile(rig,profile="source"):
 
 
 
+
+def height_at(tris,x,z):
+    if not len(tris):return None
+    a=tris[:,0];u=tris[:,1]-a;v=tris[:,2]-a
+    den=u[:,0]*v[:,2]-u[:,2]*v[:,0]
+    den=np.where(abs(den)>1e-10,den,np.nan)
+    b=((x-a[:,0])*v[:,2]-(z-a[:,2])*v[:,0])/den
+    c=(u[:,0]*(z-a[:,2])-u[:,2]*(x-a[:,0]))/den
+    ys=(a[:,1]+b*u[:,1]+c*v[:,1])[(b>=-1e-6)&(c>=-1e-6)&(b+c<=1.+1e-6)]
+    return float(ys.max()) if len(ys) else None
+
+def add_skin_sites(group,selected,raw,meshes):
+    # No projected rectangles: both vertical rays must hit real source faces.
+    from autoport_collision import hull_faces
+    hood={(m['name'],m['part']) for m in group['meshes'] if panel_kind(m['name'])=='hood'}
+    sheet=[m.P[m.I] for m in meshes if (m.name,m.part) in hood and len(m.I)]
+    if not sheet:return [],[]
+    sheet=np.concatenate(sheet)
+    engines={}
+    for x in raw.values():
+        k=x['raw'].get('engineGroup')
+        if not isinstance(k,(str,list)):continue
+        if not any(isinstance(i,str) and i.lower() in ('engine_block','engineblock') for i in ([k] if isinstance(k,str) else k)):continue
+        engines.setdefault(x['part'],[]).append(x['pos'])
+    added=[];log=[]
+    for owner,points in sorted(engines.items()):
+        block=np.unique(np.array(points,dtype=float),axis=0);faces=hull_faces(block)
+        if not faces:continue
+        cap=block[np.array(faces,dtype=int)]
+        # A real engine node cage may be rear-mounted or not even below this hood.
+        lo,hi=block.min(0),block.max(0);span=hi-lo
+        if min(span[0],span[2])<.15:continue
+        for fx,fz in ((.5,.5),(.34,.21),(.66,.79)):
+            x=lo[0]+fx*span[0];z=lo[2]+fz*span[2]
+            top=height_at(cap,x,z);skin=height_at(sheet,x,z)
+            if top is None or skin is None or not .014<skin-top<.42:continue
+            # A depth/stiffener node below the motor is NOT an exterior sheet sample.
+            close=False
+            for q in list(selected)+added:
+                if np.hypot(q[0]-x,q[2]-z)>min(.18,.30*min(span[0],span[2])):continue
+                qtop=height_at(cap,q[0],q[2])
+                if qtop is not None and q[1]-qtop>.012 and abs(q[1]-skin)<.065:
+                    close=True;break
+            if close:continue
+            p=np.array((x,skin,z))
+            if min(np.linalg.norm(p-q) for q in list(selected)+added)<.032:continue
+            added.append(p);log.append({'source':owner,'method':'hood DAE triangle above authored engine_block JBeam hull','rest_gap_m':round(skin-top,5),'position':p.tolist()})
+            if len(added)>=3:return added,log
+    return added,log
+
+
 def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regularization=.5,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None,collision_semantics=False):
     if source_axes not in ('beamng','normalized'):raise ValueError('Unsupported source axes')
     mass_regularization=num(mass_regularization)
@@ -293,7 +423,7 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
     scale=num(geometry.get('scale'),default=1);offset=np.asarray(geometry.get('offset',[0,0,0]),dtype=float)
     if not .1<=scale<=10 or offset.shape!=(3,) or not np.isfinite(offset).all():raise ValueError('Invalid shared normalization')
     raw,source_links,var=read_source(selected_parts,config,scale,offset,source_axes,warnings)
-    wheels=wheels_from_source(selected_parts,raw,var,geometry,lo,hi,warnings,config)
+    wheels=wheels_from_source(selected_parts,raw,var,{**geometry,'beamng_wheel_mounts':source_axes=='beamng'},lo,hi,warnings,config)
     front=np.mean([wheels[n]['center'][2] for n in ('FL','FR')]);rear=np.mean([wheels[n]['center'][2] for n in ('RL','RR')])
     wb=rear-front;za=front+wb*.18;zb=rear-wb*.18
     groups,mesh_groups=panel_groups(rec,semantic_panel_roles(selected_parts) if collision_semantics else None)
@@ -516,6 +646,30 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
             if ids:
                 avg=sum(records[i]['mass'] for i in ids)/len(ids)
                 for i in ids:records[i]['mass']=(1-mass_regularization)*records[i]['mass']+mass_regularization*avg
+    # All pre-existing nodes, links and mount choices retain their order and parameters.
+    # Split the local hood mass budget AFTER zone regularization: other parts keep their masses.
+    hood_sites=[]
+    if collision_semantics and geometry.get('_hood_surfaces'):
+        for key,g in groups.items():
+            if g['kind']!='hood':continue
+            ids=part_groups[key];original=ids[:];points=np.array([records[i]['pos'] for i in original])
+            sites,evidence=add_skin_sites(g,points,raw,geometry['_hood_surfaces'])
+            for p,source in zip(sites,evidence):
+                delta=points-p;ds=np.linalg.norm(delta,axis=1)
+                # Reach in four quadrants of the plate; never attach a new
+                # contact sample to a hinge, the engine or the chassis.
+                ends={}
+                for j in np.argsort(ds):
+                    if .032<=ds[j]<=1.05:ends.setdefault((delta[j,0]>=0,delta[j,2]>=0),original[j])
+                to=list(ends.values())
+                if len(to)<3:continue
+                q=sum(records[i]['mass'] for i in to)/len(to)*.63
+                if any(records[i]['mass']-q/len(to)<.10 for i in to):continue
+                idx=add(p,4,key+':contact:'+str(len(ids)),q)
+                for i in to:
+                    records[i]['mass']-=q/len(to)
+                    if not edge(idx,i,1.55e6,4800,.075,1.10):raise ValueError('Invalid hood probe cross-brace')
+                ids.append(idx);hood_sites.append(dict(source,group=key,node=idx,cross_beams=to))
     adj=[[] for _ in records]
     for b in beams:adj[b['a']].append(b['b']);adj[b['b']].append(b['a']);b['yield']=b.pop('yield_')
     seen={0};todo=[0]
@@ -528,6 +682,7 @@ def build_rig(selected_parts,config,geometry,*,source_axes='beamng',mass_regular
     report['static_mass_estimate_kg']=static_mass
     report['mass_calibration']=mass_calibration
     if mass_calibration and abs(report['mass_kg']-mass)>1.:raise ValueError('Reduced rig cannot reproduce the requested reference mass within 1 kg')
+    if hood_sites:report['hood_contact_sites']=hood_sites
     report['adaptation_counts']={**audit,'source_body_edge_disposition':dict(source_edge_audit)}
     rig=dict(version=1,nodes=records,beams=beams,wheels=wdefs,node_names=names,part_groups=part_groups,bindGroups=part_groups,mesh_groups=mesh_groups,target_mass_kg=report['mass_kg'],source_axes='Y-up,-Z-forward,meters',autoport_report=report)
     pack_powertrain(profile)

@@ -315,6 +315,105 @@ def slots(o):
         for row in rows[1:]:
             if isinstance(row,list) and len(row)>max(ix,default) and isinstance(row[ix],str):
                 yield row[ix],row[default] if isinstance(row[default],str) else ''
+def _literal_closure_signature(name,obj):
+    """Only a named mechanical closure with its own literal flex group.
+
+    This is not a general duplicate-node resolver. We use it solely to identify
+    a stale, unreachable standard PC slot competing with one active closure.
+    """
+    from autoport_rig import panel_kind
+    from autoport_profile import table
+    info=obj.get('information',{})
+    kind=panel_kind(name) or panel_kind(str(obj.get('slotType',''))) or (panel_kind(str(info.get('name',''))) if isinstance(info,dict) else None)
+    if kind not in ('hood','trunk','door'):return None
+    authored=set();rows=obj.get('flexbodies')
+    if not isinstance(rows,list):return None
+    for row in rows:
+        if isinstance(row,list) and len(row)>=2 and isinstance(row[0],str) and row[0].casefold() not in ('mesh','meshname'):
+            vals=row[1] if isinstance(row[1],list) else [row[1]]
+            authored.update(x for x in vals if isinstance(x,str) and x)
+    if not authored:return None
+    positions={};bound=set()
+    for row in table(obj.get('nodes',[])):
+        id=row.get('id');xyz=[row.get(k) for k in ('posX','posY','posZ')];groups=row.get('group')
+        hit=authored.intersection(x for x in (groups if isinstance(groups,list) else [groups]) if isinstance(x,str))
+        if not hit or not isinstance(id,str) or not id or not all(type(v) in (float,int) and math.isfinite(v) for v in xyz):continue
+        if id in positions:return None # ambiguous even within this part
+        positions[id]=np.array(xyz,dtype=float);bound.update(hit)
+    return (kind,positions,bound) if len(positions)>=4 else None
+
+def _stale_closure_match(slot,name,parts,active):
+    """Match one unreachable standard slot to one duplicate physical closure.
+
+    Path-based aliases, unresolved dependencies and distinct nearby parts retain
+    the old fallback. Both parts need authored groups, shared unique node IDs,
+    near-identical literal rest positions and a non-collinear attachment area.
+    """
+    obj=parts.get(name)
+    if not isinstance(obj,dict) or obj.get('slotType')!=slot or name in active:return None
+    signature=_literal_closure_signature(name,obj)
+    if signature is None:return None
+    kind,nodes,groups=signature;matches=[]
+    for owner,other in active.items():
+        # Main-tree owners and their concrete slots only; no orphan-to-orphan inference.
+        if not isinstance(other,dict) or other.get('slotType')==slot:continue
+        other_signature=_literal_closure_signature(owner,other)
+        if other_signature is None:continue
+        other_kind,other_nodes,other_groups=other_signature
+        if kind!=other_kind or groups.intersection(other_groups):continue
+        shared=sorted(set(nodes).intersection(other_nodes))
+        if len(shared)<4 or len(shared)<.8*min(len(nodes),len(other_nodes)):continue
+        a=np.array([nodes[i] for i in shared]);b=np.array([other_nodes[i] for i in shared]);d=np.linalg.norm(a-b,axis=1)
+        if float(np.max(d))>.12 or min(np.linalg.matrix_rank(a-a.mean(0),tol=.015),np.linalg.matrix_rank(b-b.mean(0),tol=.015))<2:continue
+        matches.append((owner,len(shared),float(np.max(d))))
+    return matches[0] if len(matches)==1 else None
+def _inactive_sibling_closure_slots(parts,active,flat,used,matched):
+    """After a proven stale duplicate closure, retire only exact standard
+    slots exclusively declared by inactive same-slot body siblings/descendants.
+    Missing/foreign/path-based/unknown-parent parts are never inferred inactive.
+    """
+    if not matched:return set()
+    parents=collections.defaultdict(set);bytype=collections.defaultdict(set)
+    for name,obj in parts.items():
+        slot_type=obj.get('slotType')
+        if isinstance(slot_type,str):bytype[slot_type].add(name)
+        for slot,_ in slots(obj):parents[slot].add(name)
+    def descendants(start):
+        seen=set();todo=[start]
+        while todo:
+            name=todo.pop()
+            if name in seen or name not in active:continue
+            seen.add(name)
+            if len(seen)>2048:return set()
+            todo.extend(flat.get(s,d) for s,d in slots(active[name]))
+        return seen
+    inactive=set();closure_inactive=set()
+    for orphan_slot,match in matched.items():
+        owner=match[0];ps=parents.get(orphan_slot,set())
+        if not ps or ps.intersection(active):continue
+        for body,obj in active.items():
+            st=obj.get('slotType')
+            # Concrete primary body variant slot, not generic accessory/bodykit.
+            if not isinstance(st,str) or not re.search(r'(?:^|[_-])body$',st,re.I):continue
+            if len(bytype[st].intersection(active))!=1 or owner not in descendants(body):continue
+            siblings=bytype[st]-active.keys()
+            if ps<=siblings:
+                inactive.update(siblings)
+                closure_inactive.update(bytype.get(orphan_slot,set())-active.keys())
+    if not inactive:return set()
+    def unused(slot):return slot not in used and not bytype.get(slot,set()).intersection(active)
+    # Direct stale body sibling slots (e.g. coupe rear glass) are safe to omit.
+    # For child slots, only propagate through the actual conflicting closure
+    # branch. Do not blanket-retire descendants of sibling bumpers or wheels.
+    blocked={slot for slot,pp in parents.items() if unused(slot) and pp<=inactive}
+    visited=set()
+    while True:
+        advance=False
+        for slot,pp in parents.items():
+            if slot in visited or not unused(slot) or not pp<=closure_inactive:continue
+            visited.add(slot);blocked.add(slot);closure_inactive.update(bytype.get(slot,set()));advance=True
+        if not advance:break
+    return blocked
 def resolve_parts(parts,config,vdir,notes):
     explicit=config.get('parts',{})
     if not isinstance(explicit,dict):raise AutoPortError('Only static format 2-style part mapping is supported')
@@ -344,9 +443,25 @@ def resolve_parts(parts,config,vdir,notes):
         visiting.remove(name)
     if main:visit(main)
     # Some modern slot configs have path-based keys not found in the
-    # conventional slot table. Honor explicit nonempty references as data.
+    # conventional slot table. Retain fallback unless a literal standard slot
+    # is provably a stale duplicate of a closure reachable from the active main.
+    active=dict(selected) if main in selected else {}
+    matched={}
     for slot,name in flat.items():
-        if slot not in used_slots and name:visit(name)
+        if active and slot not in used_slots and name:
+            match=_stale_closure_match(slot,name,parts,active)
+            if match:matched[slot]=match
+    blocked=_inactive_sibling_closure_slots(parts,active,flat,set(used_slots),matched)
+    for slot,name in flat.items():
+        if slot not in used_slots and name:
+            if slot in matched:
+                owner,count,err=matched[slot]
+                notes.add(f'Ignored unreachable stale closure slot {slot} ({name}); active {owner} owns {count} shared literal nodes within {err:.3f} m')
+                continue
+            if slot in blocked and name in parts and parts[name].get('slotType')==slot and name not in active:
+                notes.add(f'Ignored unreachable stale sibling body slot {slot} ({name}); every known declaring parent belongs to inactive body variant')
+                continue
+            visit(name)
     if missing:notes.add(f'{len(missing)} selected/default parts unavailable (often game/common dependencies)')
     if not selected:notes.add('No static JBeam part selection; geometry/rig fallback only')
     return selected,sorted(missing),main
@@ -620,6 +735,106 @@ def bind_authored_door_glass(selected,rig,visible_meshes,notes):
     report=rig.setdefault('autoport_report',{});report['door_glass_bindings']=verified;report['door_glass_unresolved']=unresolved
     return verified,unresolved
 
+def bind_detachable_accessories(selected,config,rig,meshes,notes):
+    """Late visual-only ownership. Never change mechanical groups, collision, or vertices.
+    Choose a unique real closure from selected slot ancestry / authored flexbody groups.
+    Geometry may reject the wrong side, never establish ownership by proximity alone.
+    """
+    from autoport_profile import table
+    from autoport_rig import panel_kind
+    by_part=collections.defaultdict(set); by_group=collections.defaultdict(set)
+    row_info=collections.defaultdict(set); parents=collections.defaultdict(set)
+    # Visual weights are separate from physical break probes. A heat trace/marking on
+    # a window follows the door but does not become an independently breaking pane.
+    mapping=rig['mesh_groups']; visual={};groups=rig['part_groups'];nodes=rig['nodes']
+    cfg=config.get('parts',{})
+    known={m.name for m in meshes}
+    domains={}; fixed_groups=set(); anchors=set()
+    # Full connectivity of a zone-4 component is required, not a few co-located nodes.
+    parent=list(range(len(nodes)))
+    def find(i):
+        while parent[i]!=i:parent[i]=parent[parent[i]];i=parent[i]
+        return i
+    for b in rig['beams']:
+        a,c=b['a'],b['b']
+        if nodes[a]['zone']==nodes[c]['zone']==4:parent[find(a)]=find(c)
+    sizes=collections.Counter(find(i) for i,n in enumerate(nodes) if n['zone']==4)
+    for k,obj in selected.items():
+        for slot,default in slots(obj):
+            child=cfg.get(slot,default)
+            if isinstance(child,str) and child in selected and child!=k:parents[child].add(k)
+        for row in table(obj.get('flexbodies')):
+            name=row.get('mesh'); refs=row.get('[group]:',row.get('[group]'))
+            if not isinstance(name,str):continue
+            if isinstance(refs,str):refs=[refs]
+            if not isinstance(refs,list) or not refs or not all(isinstance(s,str) and s and not s.startswith('$') for s in refs):continue
+            refs=frozenset(refs);row_info[name].add((k,refs))
+            if name not in known:continue
+            mech=mapping.get(name);ids=groups.get(mech,[])
+            kind=panel_kind(name) or (panel_kind(k) if name==k else None)
+            if kind not in ('door','trunk','bumper'):
+                # Literal shell/pillar groups should not be adopted by a closure.
+                # Physical nodes on many unrelated fragments may share a generic label.
+                if name==k and re.search(r'(?:^|[_-])(?:body|frame|chassis|unibody|shell|cabin)(?:$|[_-])',name,re.I):fixed_groups.update(refs)
+                continue
+            if len(ids)<3 or len(set(ids))!=len(ids) or any(nodes[i]['zone']!=4 or find(i)!=find(ids[0]) for i in ids) or sizes[find(ids[0])]!=len(ids):continue
+            domains[mech]=kind;anchors.add(name)
+            # If a shell-owned flexbody was classified by its mesh name alone, the
+            # shell and its seats/suspension do not become descendants of that panel.
+            if not mech.startswith('mesh:'):by_part[k].add(mech)
+            for ref in refs:by_group[ref].add(mech)
+    # Search all selected incoming paths. Multiple owners/cycles/unresolved branches
+    # are not a proof; an independent sub-assembly with a closer owner stops the search.
+    cache={}
+    def nearest(k,trail):
+        if k in cache:return cache[k]
+        if k in trail or len(trail)>=64:return {None}
+        if k in by_part:return by_part[k]
+        if panel_kind(k) in ('hood','fender'):return {None}
+        ps=parents.get(k);res=set()
+        if not ps:return {None}
+        for p in ps:res.update(nearest(p,trail|{k}))
+        cache[k]=res;return res
+    spans={}
+    # Only small 1D bounds; avoid expanding all geometry for every mesh.
+    for m in meshes:
+        if m.name not in row_info:continue
+        lo=float(m.P[:,0].min());hi=float(m.P[:,0].max())
+        pre=spans.get(m.name,(lo,hi));spans[m.name]=(min(pre[0],lo),max(pre[1],hi))
+    bound=[]
+    for name in sorted(known):
+        rows=row_info.get(name,set())
+        if len(rows)!=1:continue
+        k,refs=next(iter(rows));label=name.casefold()
+        if name in anchors:continue
+        if refs & fixed_groups:continue
+        if any(s in label for s in ('hinge','latch','pillar','sill','subframe','chassis','jamb','aperture','quarterglass','quarter_glass','windshield','windscreen','sunroof','roofglass','interiormirror','intmirror')):continue
+        ancestors=nearest(k,set()); literal=set().union(*(by_group.get(r,set()) for r in refs))
+        # Prefixes are supporting evidence for broad authors (body-level flexbody
+        # records); the category itself never supplies a left/right binding.
+        clue=('door' if any(s in label for s in ('door','doorglass','doorhandle','windowframe','mirror')) else
+              'bumper' if any(s in label for s in ('bumper','lip','foglamp','foglight','grille','grill')) else
+              'trunk' if any(s in label for s in ('spoiler','decklid','trunk','tailgate')) else None)
+        if literal and None not in ancestors:
+            possible=literal & ancestors
+        elif None not in ancestors:possible=ancestors
+        elif ancestors=={None} and (clue or any(s in label for s in ('badge','lettering','emblem','trim','moulding','molding'))):possible=literal
+        else:continue
+        if clue:possible={g for g in possible if domains.get(g)==clue}
+        if len(possible)!=1:continue
+        g=next(iter(possible));kind=domains[g]
+        if kind=='door':
+            lo,hi=spans[name];sx=sum(nodes[i]['pos'][0] for i in groups[g])/len(groups[g])
+            if abs(sx)<.05 or (sx>0 and lo<-.03) or (sx<0 and hi>.03):continue
+        if mapping.get(name)==g:continue
+        bound.append(dict(mesh=name,part=k,group=g,refs=sorted(refs),evidence='selected-slot' if None not in ancestors else 'literal-flexbody-group'))
+        visual[name]=g
+    rig['_accessory_visual_groups']=visual
+    rig['autoport_report']['detachable_accessory_bindings']=bound
+    if bound:notes.add(f'{len(bound)} visual accessories bound exclusively to source-proven detachable assembly nodes')
+    return bound
+
+
 def source_lamp_slot(mesh,allow_frames=False):
     # Exact original BMW domains have additional source-proof owner checks.
     name=mesh.name;part=mesh.part;mat=mesh.material
@@ -831,6 +1046,23 @@ def pack_lamp_metadata(car,groups,extra=None):
     validate_lamp_metadata(car,q)
     return bytes(q)
 
+def selected_thruster_parts(selected):
+    # Only actual rows in active JBeam parts are evidence; a slot name, property
+    # dictionary, or the two-column header is not a requested mechanics feature.
+    found=[]
+    for name,p in selected.items():
+        rows=p.get('thrusters') if isinstance(p,dict) else None
+        if not isinstance(rows,list):continue
+        count=0
+        for row in rows:
+            if not isinstance(row,(list,tuple)) or len(row)<2:continue
+            a,b=row[:2]
+            if not all(isinstance(v,(str,int)) and not isinstance(v,bool) and str(v).strip() for v in (a,b)):continue
+            if (str(a).strip().lower().rstrip(':'),str(b).strip().lower().rstrip(':'))==('id1','id2'):continue
+            count+=1
+        if count:found.append({'part':name,'rows':count})
+    return found
+
 def validate_lamp_metadata(car,q):
     require(len(q)>=56,'Short LAMP metadata');version,tri=struct.unpack_from('<II',q)
     require(version in (1,2) and tri==struct.unpack_from('<I',car,24)[0]//3 and bytes(q[8:40])==hashlib.sha256(car).digest(),'LAMP version, CARB triangle count or digest mismatch')
@@ -870,7 +1102,7 @@ def skin(meshes,rig,lamp_out=None,lamp_extra=None,lamp_source=None,lamp_tex=None
     front=base[np.isin(zones[base],[0,1,3])];rear=base[np.isin(zones[base],[0,2,3])]
     pick=[cell if len(cell) else base,front if len(front) else base,rear if len(rear) else base,base[np.isin(zones[base],[0,3])] if len(side) else base]
     lo=float(pnodes[cell,2].min()) if len(cell) else float(pnodes[:,2].min());hi=float(pnodes[cell,2].max()) if len(cell) else float(pnodes[:,2].max())
-    groups=rig.get('part_groups',{});mapping=rig.get('mesh_groups',{});keys={}
+    groups=rig.get('part_groups',{});mapping={**rig.get('mesh_groups',{}),**rig.get('_accessory_visual_groups',{})};keys={}
     for group,ids in sorted(groups.items()):
         ids=np.asarray(ids,dtype='i4')
         if len(ids) and np.all(ids>=0) and np.all(ids<len(pnodes)):keys[group]=len(pick);pick.append(ids)
@@ -1106,7 +1338,7 @@ def explicit_config_mass(vdir,files,pc,notes):
     return float(weights[0]),'exact selected '+candidates[0].name+' explicit kg metadata'
 
 
-def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audio=False,mass_regularization=.5,lamp_uv=False,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None,crush_profile="source",shadow_proxy=False,glass_zones=False,glass_overrides=None,viewer_edits=(),track_delta_m=0,clearance_delta_m=0,collision_044=False):
+def convert(source,*,compat_prop_optics=False,compat_wheel_mesh=False,vehicle=None,config=None,triangle_budget=70000,include_audio=False,mass_regularization=.5,lamp_uv=False,reference_mass_kg=None,mass_calibration_delta=None,mass_reference_source=None,crush_profile="source",shadow_proxy=False,glass_zones=False,glass_overrides=None,viewer_edits=(),track_delta_m=0,clearance_delta_m=0,collision_044=False,hood_probes_048=False):
     """Return (SSPK bytes, JSON-serializable provenance and warning report).
     The input is a local path. For ZIP, safe ephemeral staging is deleted before return.
     """
@@ -1176,9 +1408,19 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
                 if len(p):near=p[np.linalg.norm(p-center,axis=1)<.45]
             if len(near)>=2:flex_refs[mesh]=near
         materials=sorted([f for f in local if f.name.lower().endswith('.materials.json') or f.name.casefold() in ('materials.json','materials.cs')],key=lambda f:(f.is_relative_to(vdir),f.as_posix().lower()))
-        pal=MaterialPalette(source_root,vdir,materials,cfg,info,load_relaxed)
-        from autoport_optics import controls,prepare
+        # Trim-specific named paints override the catalog preset, never the explicit PC colors.
+        trim=next((f for f in files if f.parent==vdir and f.name.casefold()==('info_'+pc+'.json').casefold()),None)
+        if trim:
+            try:meta=load_relaxed(trim)
+            except (ValueError,OSError):meta=None
+            if isinstance(meta,dict):
+                info={**info,**{k:v for k,v in meta.items() if k.startswith(('defaultColor','default_color','defaultPaintName'))}}
+        from autoport_materials import selected_global_skin
+        pal=MaterialPalette(source_root,vdir,materials,cfg,info,load_relaxed,global_skin=selected_global_skin(selected,cfg))
+        from autoport_optics import controls,prepare,prop_domains
         pal.lamp_aliases={} if any(n in owners for n in ('svg70_headlight_L','svg70_headlight_R','svg70_taillight_L','svg70_taillight_R')) else set(controls(selected))
+        prop_evidence=prop_domains(selected) if lamp_uv and not pal.lamp_aliases else ({},set())
+        if compat_prop_optics and prop_evidence[0]:pal.prop_lamp_domains=prop_evidence
         from autoport_optics import off_aliases
         pal.lamp_off_sources,physical_glow_materials=off_aliases(selected,pal.lamp_aliases)
         pal.off_invisible={str(k).casefold() for item in selected.values() if isinstance(item,dict) and isinstance(item.get('glowMap'),dict) for k,row in item['glowMap'].items() if isinstance(row,dict) and str(row.get('off','')).casefold() in ('invis','invisible')}
@@ -1277,6 +1519,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         geometry_map=collections.defaultdict(list)
         for m in body:geometry_map[(m.name,m.part)].append(m.P)
         geometry={'meshes':[],'wheels':wcenters,'fallback_wheel_radii':fallback_wheel_radii,'offset':offset.tolist(),'bounds':[lo.tolist(),hi.tolist()],'scale':1.0,'vehicle':vdir.name}
+        if hood_probes_048 and collision_044:geometry['_hood_surfaces']=body
         for (name,part),P in sorted(geometry_map.items()):
             positions=np.vstack(P)
             if len(positions)>24000:
@@ -1316,6 +1559,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             from autoport_collision import gen as collision_gen,cross_brace
             col_model,col_report=collision_gen(rig,selected,raw_hubs,body,offset,notes)
             if col_model:col_report['added_braces']=cross_brace(rig,raw_links)
+        bind_detachable_accessories(selected,cfg,rig,body,notes)
         from autoport_optics import bake_cover_backing
         if lamp_uv and pal.lamp_aliases:bake_cover_backing(body,pal,notes)
         raw_body=body;rawtri=sum(len(m.I) for m in raw_body)
@@ -1366,7 +1610,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         chunks={b'NAME':display.encode('utf-8'),b'CARB':car}
         if col_model:
             from autoport_collision import pack as pack_collision
-            chunks[b'COLL']=pack_collision(car,col_model)
+            chunks[b'COLL']=pack_collision(car,col_model,[p['node'] for p in rig['autoport_report'].get('hood_contact_sites',[])])
         pane_report=[]
         if glass_out:
             from autoport_glass import pack as pack_glass, KINDS
@@ -1396,6 +1640,16 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
         lamp_report=dict(version=2 if lamp_extra and b'LAMP' in chunks else 1 if b'LAMP' in chunks else 0,triangles=lamp_counts,source_uv_vertices=len(lamp_extra.get('uv',[])),source_mask_bytes=len(lamp_extra.get('texture',b'')),source_mask_sha256=hashlib.sha256(lamp_extra['texture']).hexdigest() if lamp_extra.get('texture') else None,authored_glowmap_domains=glow_evidence,omitted_glowmap_domains=[x for x in glow_domains.values() if x and x.get('v1_allowed') is False],glowmap_unambiguous_domain_count=sum(x is not None for x in glow_domains.values()),glowmap_excluded_domain_count=sum(x is None for x in glow_domains.values()),representation='v2 exact retained source UV mask' if lamp_extra else 'v1 uniform tagged material domain; authored glow texture and individual high/low controls are not stored' if b'LAMP' in chunks else 'no verified retained lamp domain')
         if projected is not None:
             lamp_report.update(representation='Projected source light pattern on original optical surfaces; rear/legacy uses triangle coverage',projected_sources=[{'materials':v['materials'],'modes':v['modes'],'lit_texels':int(np.count_nonzero(v['mask']>=12))} if v is not None else None for v in projected],authoritative_uniform=False)
+        if prop_evidence[0]:
+            sources=lamp_report.get('projected_sources') or []
+            estimated=[i for i,x in enumerate(sources) if x and any(s.startswith('compat:') for s in x.get('modes',[]))]
+            if estimated or not all(lamp_counts):
+                lamp_report['prop_optics']={'compatibility_slots':estimated,'selected_spotlight_flexbodies':sorted({mesh for _,mesh in prop_evidence[0]}),'red_brake_inferred':any('inferred, no selected brake prop' in s for x in sources if x for s in x.get('modes',[])),'note':'No authored luminous UV texture for inferred channels. Unselected duplicate JBeam prop definitions are never merged.'}
+        from autoport_wheel_frame import missing_whole_wheel_set
+        if wraw is None and compat_wheel_mesh and not any(m.wheel for m in meshes) and missing_whole_wheel_set(cfg,missing):
+            from autoport_wheel_frame import compatibility_wheel
+            wraw,wreport=compatibility_wheel(rig,cfg,notes)
+            if wraw is not None:notes.discard('No complete local source rim+tire mesh; runtime procedural wheel')
         if wraw is not None:chunks[b'WHEL']=wraw
         if pwr and pwr.get('enabled',True):chunks[b'PWR1']=pack_powertrain(pwr)
         else:notes.add('No supported source powertrain curve/gears; runtime basic fallback')
@@ -1405,7 +1659,7 @@ def convert(source,*,vehicle=None,config=None,triangle_budget=70000,include_audi
             if araw:chunks[b'AUDI']=araw
         pack=pack_sspk(chunks);unpack_sspk(pack)
         report={'format':'SSPK v1','source':source.name,'vehicle':vdir.name,'config':pc,'display_name':display,
-                'input':input_report,'selection':{'main':main,'selected_parts':list(selected),'missing_parts':missing,
+                'input':input_report,'selection':{'main':main,'selected_parts':list(selected),'missing_parts':missing,'unsupported_thrusters':selected_thruster_parts(selected),
                 'selected_part_origins':{k:origins[k] for k in selected if k in origins},'missing_flex_meshes':absent,'inactive_flex_meshes':inactive,'jbeam_errors':errors,
                 'selected_meshes':sorted(set(m.name for m in body))},
                 'source_geometry':geometry_report,'geometry_failures':fail,'material':pal.report(),'body_bounds':geometry['bounds'],

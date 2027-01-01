@@ -136,6 +136,21 @@ def _bound_dae_scenes(scenes,visual,notes):
     need(isinstance(ref,str) and ref.startswith('#') and len(ref)>1,'external DAE references unsupported')
     return [s for s in scenes if s.get('id')==ref[1:]]
 
+def _authored_empty_mesh(mesh,ns):
+    # A Blender placeholder can have zero-position/normals tables and no
+    # primitive at all. No actual or declared primitive may bypass bounds.
+    if any(e.tag not in (ns+'source',ns+'vertices') for e in mesh):return False
+    sources=mesh.findall(ns+'source')
+    if not sources:return False
+    for s in sources:
+        arr=s.find(ns+'float_array');acc=s.find(ns+'technique_common/'+ns+'accessor')
+        if arr is None or acc is None or arr.get('count')!='0' or (arr.text or '').strip():return False
+        if not arr.get('id') or acc.get('source')!='#'+arr.get('id') or acc.get('count')!='0' or acc.get('offset','0')!='0':return False
+        stride=acc.get('stride','1')
+        if not stride.isascii() or not stride.isdecimal() or len(stride)>2 or not (1<=int(stride)<=16):return False
+    return True
+
+
 def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,explicit_mounts=None):
     # Stream and retain only source geometry selected by the original exact
     # node/geometry identifiers. Material libraries and scene transforms survive.
@@ -194,6 +209,9 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
         need(g is not None,'missing DAE geometry')
         mesh=g.find(ns+'mesh')
         if mesh is None:return
+        if _authored_empty_mesh(mesh,ns):
+            notes.add('Source empty COLLADA placeholder, zero arrays and no primitives: '+name+' / '+str(g.get('id')))
+            return False  # Do not let an empty scene node hide a later real mesh with this name.
         src={};invalid_uv=set();orphan_masks={}
         streams=collections.defaultdict(set)
         for i in mesh.findall('.//'+ns+'input'):
@@ -220,6 +238,30 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
                     orphan_masks[id(mat)]=good
                 else:need(roles=={'NORMAL'},'DAE source buffer invalid')
             src[s.get('id')]=mat
+        # Never parse unbound secondary attributes. Malformed optional UV1
+        # only removes that palette layer, never the source geometry.
+        uv_elements={s.get('id'):s for s in mesh.findall(ns+'source')}
+        uv_cache={}
+        def optional_uv1(ref):
+            if ref in invalid_uv:return None
+            if ref in src:return src[ref]
+            if ref in uv_cache:return uv_cache[ref]
+            value=None
+            elem=uv_elements.get(ref)
+            if elem is not None:
+                acc=elem.find(ns+'technique_common/'+ns+'accessor')
+                fa=elem.find(ns+'float_array')
+                if acc is not None and fa is not None:
+                    try:
+                        stride=int(acc.get('stride','1'));offset=int(acc.get('offset','0'));count=int(acc.get('count','0'))
+                        if 2<=stride<=16 and 0<count<=RAW_VERTEX_LIMIT and offset>=0:
+                            raw=np.fromstring(fa.text or '',sep=' ',dtype='f4')
+                            if offset+count*stride<=len(raw):
+                                ar=raw[offset:offset+count*stride].reshape(count,stride)[:,:2]
+                                if finite(ar):value=ar
+                    except (ValueError,TypeError,OverflowError):pass
+            uv_cache[ref]=value
+            return value
         vv={}
         for v in mesh.findall(ns+'vertices'):
             vmap={e.get('semantic'):local(e.get('source')) for e in v.findall(ns+'input')}
@@ -244,9 +286,16 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             if not ins:continue
             stride=1+max(int(e.get('offset','0')) for e in ins)
             need(1<=stride<=16,'bad DAE stride')
-            attrs={};bad_uv=False
+            attrs={};bad_uv=False;uv1=None
+            mat=matmap.get(tr.get('material'),tr.get('material') or name)
             for e in ins:
-                if e.get('set','0')!='0':continue
+                if e.get('set','0')!='0':
+                    if e.get('set')=='1' and e.get('semantic')=='TEXCOORD' and hasattr(palette,'needs_palette_uv1') and palette.needs_palette_uv1(mat):
+                        raw=e.get('source') or ''
+                        a=optional_uv1(raw[1:]) if raw.startswith('#') else None
+                        ix=int(e.get('offset','0'))
+                        if a is not None and 0<=ix<stride:uv1=(a,ix)
+                    continue
                 role=e.get('semantic');source=local(e.get('source'));ix=int(e.get('offset','0'))
                 if role=='VERTEX':
                     for sem,s in vv[source].items():
@@ -302,6 +351,10 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
                 if arr is not None:need(d[:,ix].min()>=0 and d[:,ix].max()<len(arr),'DAE attribute index bounds')
             if id(PP) in orphan_masks:need(orphan_masks[id(PP)][d[:,idp]].all(),'DAE referenced invalid position')
             keys=np.column_stack((d[:,idp],d[:,idn] if nn is not None else np.zeros(len(d),'i4'),d[:,idu] if uu is not None else np.zeros(len(d),'i4')))
+            if uv1 is not None:
+                arr,ix=uv1
+                if arr.shape[1]>=2 and d[:,ix].min()>=0 and d[:,ix].max()<len(arr):keys=np.column_stack((keys,d[:,ix]))
+                else:uv1=None
             unique,inv=np.unique(keys,axis=0,return_inverse=True);inv=inv.reshape(-1,3).astype('u4')
             NN=nn[unique[:,1],:3] if nn is not None else None
             bad_normals=(~(np.isfinite(NN).all(axis=1)&(np.abs(NN)<1e6).all(axis=1))) if NN is not None else None
@@ -329,14 +382,18 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
                         if 0<len(gone)<len(inv):
                             keep=np.ones(len(inv),dtype=bool);keep[gone]=False;inv=inv[keep]
                             notes.add('Fully transparent source alpha-test microfaces omitted conservatively')
-            C=palette.colors(mat,U,name,default.get(mat,[.58,.58,.58]),len(P))
+            uvopt={'alt_uv':{'1':uv1[0][unique[:,3],:2]}} if uv1 is not None else {}
+            C=palette.colors(mat,U,name,default.get(mat,[.58,.58,.58]),len(P),**uvopt)
             textured=bool(U is not None and (palette.has_texture(mat) if hasattr(palette,'has_texture') else len(C)>0 and float(np.max(np.ptp(C,axis=0)))>.012))
             smooth=paint_material(mat) or 'glass' in mat.lower() or wheel
             # A broad painted panel needs the actual authored shading. The
             # old relaxed directional merge averaged up to 56-degree corner
             # normals; this produced facets on formerly smooth doors/quarters.
             lamp_uv=[] if name in ('svg70_headlight_L','svg70_headlight_R') and part==name and mat in ('headlight_frame_1','headlight_frame_2') else None
-            if mat.casefold() in getattr(palette,'lamp_aliases',()) and not wheel:
+            from autoport_optics import optic_atlas
+            domains=getattr(palette,'prop_lamp_domains',None)
+            prop_uv=domains and ((part,name) in domains[0] or (part,name) in domains[1]) and optic_atlas(mat)
+            if (mat.casefold() in getattr(palette,'lamp_aliases',()) or prop_uv) and not wheel:
                 lamp_uv=[]
             if paint_material(mat) and not wheel:
                 res=weld(P,N if N is not None else normals(P,inv),C,inv)
@@ -371,7 +428,8 @@ def read_dae(path,selected,palette,seen,notes,body_wheels,flex_references=None,e
             part=selected.get(key,'')
             if key in body_wheels:wheel=True
             else:wheel=False
-            emit(node,inst,M,key,part,wheel);emitted.add(key);instances.add(stamp)
+            if emit(node,inst,M,key,part,wheel) is not False:emitted.add(key)
+            instances.add(stamp)
         seen.update(emitted)
         for child in node.findall(ns+'node'):walk(child,M,depth+1)
     if scenes:
